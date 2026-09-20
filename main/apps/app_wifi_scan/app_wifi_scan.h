@@ -1,10 +1,12 @@
 /**
  * @file app_wifi_scan.h
- * @brief Read-only viewer for the DeepSeek API account balance,
- * fetched once per app open through hermes-mcp-xiaozhi. No writes to
- * any server - this app is display-only. No encoder interaction
- * (there's nothing to browse, just one account's balance) beyond the
- * project-wide quit gesture.
+ * @brief Read-only dual viewer for the GLM Coding Plan quota and the
+ * DeepSeek API balance, each fetched once per app open straight from
+ * the vendors over HTTPS (keys live in the gitignored
+ * deepseek_config.h). No writes to any server - this app is
+ * display-only. Turn the dial or swipe left/right to flip between the
+ * GLM and DeepSeek pages; the encoder button quits, same convention as
+ * every other app.
  */
 #pragma once
 #include "../app.h"
@@ -12,6 +14,7 @@
 #include "gui/gui_wifi_scan.h"
 #include "deepseek_config.h"
 #include "../utilities/deepseek_client/deepseek_client.h"
+#include "../utilities/glm_client/glm_client.h"
 
 
 namespace MOONCAKE
@@ -20,15 +23,19 @@ namespace MOONCAKE
     {
         namespace WIFI_SCAN
         {
-            enum class State { CONNECTING, CONTROLLING, ERROR };
+            enum class State { PENDING, OK, FAILED };
+            enum class Page { GLM = 0, DEEPSEEK = 1 };
 
             struct Data_t
             {
                 HAL::HAL* hal = nullptr;
 
-                State state = State::CONNECTING;
-                std::string error_message;
+                Page page = Page::GLM;
 
+                State glm_state = State::PENDING;
+                State ds_state = State::PENDING;
+
+                GLM_CLIENT::QuotaInfo glm;
                 DEEPSEEK_CLIENT::BalanceInfo balance;
             };
         }
@@ -39,8 +46,11 @@ namespace MOONCAKE
                 const char* _tag = "deepseek";
 
                 void _handle_touch();
+                void _handle_encoder();
                 void _render();
-                void _fetch();
+                void _fetch_glm();
+                void _fetch_deepseek();
+                void _refetch_current_page();
 
             public:
                 WIFI_SCAN::Data_t _data;
