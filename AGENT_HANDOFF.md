@@ -101,6 +101,16 @@ python3 test/test_reachy_dial_contract.py
 - The fix added `Simple_Menu::goToItem()` and removed the forced first-item reset.
 - Launcher calls `goToItem(DEFAULT_SELECTED_APP)` with `DEFAULT_SELECTED_APP = 6`.
 
+## DeepSeek App: GLM + DeepSeek Dual Pages (2026-09-20)
+
+- Launcher slot 4 (`WiFi_Scan`) is a two-page read-only viewer: GLM Coding Plan quota and DeepSeek balance.
+- Both fetch directly over HTTPS from the vendors (`open.bigmodel.cn/api/monitor/usage/quota/limit`, `api.deepseek.com/user/balance`) with keys from the gitignored `main/apps/app_wifi_scan/deepseek_config.h` (same keys as `~/.hermes/.env` on the Mac / the codex-usage widget). The old hermes proxy hop is gone; it masked an unavailable (negative-balance) DeepSeek account as `Unreachable`.
+- GLM parsing mirrors the widget: `CREDIT_LIMIT` items with `nextResetTime` within 24h are the 5h window, the rest weekly. `nextResetTime` is epoch-ms beyond int32 - parsed via `valuedouble`.
+- Encoder rotation or horizontal swipe (>=50px) flips pages; tap on a failed page refetches only that source; encoder button quits.
+- Chinese labels use `GUI_FONT_CN_SMALL`; reset countdowns are relative and suppressed when the clock predates 2020 (NTP not synced).
+- Verified on device: both pages render, both TLS handshakes validated, contract tests in `test/test_quota_dial_contract.py` pass, commit `12ee736`.
+- Known noise: each app close may report `launcher: memory leak: 0-776` - variable size matches TCP TIME_WAIT residue of the two direct HTTPS connections, not a deterministic code leak (a constant leak would be identical every session). Free mem stays ~83KB.
+
 ## Security
 
 - Do not write Home Assistant tokens, WiFi passwords, or other secrets into this file, tests, logs, commits, or Codex memory.
