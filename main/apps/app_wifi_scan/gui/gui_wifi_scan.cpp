@@ -13,9 +13,9 @@ namespace
     constexpr int TITLE_Y = 52;
     constexpr int DOTS_Y = 72;
 
-    constexpr int BAR_X = 60;
+    constexpr int BAR_X = 42;
     constexpr int BAR_Y = 138;
-    constexpr int BAR_W = 120;
+    constexpr int BAR_W = 156;
     constexpr int BAR_H = 10;
 
     constexpr long long EPOCH_2020_MS = 1577836800000LL; /* clock-unsynced guard */
@@ -142,13 +142,6 @@ void GUI_WiFi_Scan::renderGlmPage(const GLM_CLIENT::QuotaInfo& quota)
         _canvas->pushSprite(0, 0);
         return;
     }
-
-    /* Window label */
-    _canvas->setFont(GUI_FONT_CN_SMALL);
-    _canvas->setTextSize(1);
-    _canvas->setTextColor(TFT_SILVER);
-    _canvas->drawCenterString(quota.win5h.present ? "5小时窗口" : "周窗口",
-                              _canvas_half_width, 84);
 
     /* Big remaining percent */
     char pct_buf[8];

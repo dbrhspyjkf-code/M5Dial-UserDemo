@@ -62,7 +62,8 @@ class QuotaDialContractTests(unittest.TestCase):
         self.assertIn("renderDeepSeekPage", header)
         self.assertIn("_draw_page_dots", gui)
         self.assertIn("_draw_bar", gui)
-        self.assertIn("5小时窗口", gui)
+        self.assertIn("BAR_W = 156", gui)
+        self.assertNotIn("5小时窗口", gui)
         self.assertIn("周剩余", gui)
         self.assertIn("账户不可用", gui)
         # Unsynced clock must not produce garbage countdowns
