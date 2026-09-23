@@ -109,6 +109,7 @@ python3 test/test_reachy_dial_contract.py
 - Encoder rotation or horizontal swipe (>=50px) flips pages; tap on a failed page refetches only that source; encoder button quits.
 - Chinese labels use `GUI_FONT_CN_SMALL`; reset countdowns are relative and suppressed when the clock predates 2020 (NTP not synced).
 - Verified on device: both pages render, both TLS handshakes validated, contract tests in `test/test_quota_dial_contract.py` pass, commit `12ee736`.
+- 2026-09-23 reboot fix (commit `db9fd4f`): with the ir_bridge boot init (RMT TX+RX), core 0 has ZERO free CPU interrupt slots, and the first mbedtls RSA op abort()s (`Failed to allocate RSA interrupt 261`). On-device probe: core 0 ret=261, core 1 ret=0. The app's HTTPS fetches now run in a task pinned to APP_CPU (core 1). NOTE for every future HTTPS caller: any TLS from a core-0 task will hit the same abort while the IR bridge holds its RMT channels - pin to core 1 or make the IR channels lazy (create/delete per use) before adding more core-0 interrupts.
 - Known noise: each app close may report `launcher: memory leak: 0-776` - variable size matches TCP TIME_WAIT residue of the two direct HTTPS connections, not a deterministic code leak (a constant leak would be identical every session). Free mem stays ~83KB.
 
 ## Security
