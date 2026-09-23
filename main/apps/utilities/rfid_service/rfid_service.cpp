@@ -7,6 +7,7 @@
 #include <rc522.h>
 #include <cstdio>
 #include <cstring>
+#include <esp_log.h>
 
 
 namespace RFID_SERVICE
@@ -19,11 +20,29 @@ namespace RFID_SERVICE
 
     static void _turn_off_everything()
     {
-        HA_CLIENT::call_service(RFID_HA_BASE_URL, RFID_HA_TOKEN, "switch", "turn_off", RFID_SWITCH_1);
-        HA_CLIENT::call_service(RFID_HA_BASE_URL, RFID_HA_TOKEN, "switch", "turn_off", RFID_SWITCH_2);
-        HA_CLIENT::call_service(RFID_HA_BASE_URL, RFID_HA_TOKEN, "switch", "turn_off", RFID_SWITCH_3);
-        HA_CLIENT::call_service(RFID_HA_BASE_URL, RFID_HA_TOKEN, "switch", "turn_off", RFID_SWITCH_4);
-        HA_CLIENT::call_service(RFID_HA_BASE_URL, RFID_HA_TOKEN, "fan", "turn_off", RFID_FAN_1);
+        const struct { const char* domain; const char* entity; const char* name; } targets[] = {
+            { "switch", RFID_SWITCH_1, "餐厅灯" },
+            { "switch", RFID_SWITCH_2, "书台灯" },
+            { "switch", RFID_SWITCH_3, "筒灯" },
+            { "switch", RFID_SWITCH_4, "吸顶灯" },
+            { "fan",    RFID_FAN_1,    "风扇" },
+        };
+        for (const auto& t : targets)
+        {
+            const bool ok = HA_CLIENT::call_service(RFID_HA_BASE_URL, RFID_HA_TOKEN, t.domain, "turn_off", t.entity);
+            ESP_LOGI(TAG, "turn_off %s (%s): %s", t.name, t.entity, ok ? "ok" : "FAILED");
+        }
+    }
+
+    static bool _is_phone_card(uint64_t sn)
+    {
+        if (sn == RFID_PHONE_CARD_SN)
+            return true;
+#if RFID_PHONE_CARD_SN_2 != 0
+        if (sn == RFID_PHONE_CARD_SN_2)
+            return true;
+#endif
+        return false;
     }
 
     static void _event_handler(void* arg, esp_event_base_t base, int32_t event_id, void* event_data)
@@ -35,15 +54,24 @@ namespace RFID_SERVICE
         rc522_tag_t* tag = (rc522_tag_t*)data->ptr;
 
         s_last_scanned_sn = tag->serial_number;
+        ESP_LOGI(TAG, "tag scanned: SN=%llu (expect %llu / %llu)",
+                 (unsigned long long)s_last_scanned_sn,
+                 (unsigned long long)RFID_PHONE_CARD_SN,
+                 (unsigned long long)RFID_PHONE_CARD_SN_2);
 
         if (s_hal != nullptr)
         {
             s_hal->buzz.tone(4000, 100);
         }
 
-        if (s_last_scanned_sn == RFID_PHONE_CARD_SN)
+        if (_is_phone_card(s_last_scanned_sn))
         {
+            ESP_LOGI(TAG, "phone card matched -> turning off all");
             _turn_off_everything();
+        }
+        else
+        {
+            ESP_LOGI(TAG, "no match -> buzz only");
         }
     }
 

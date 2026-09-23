@@ -10,9 +10,11 @@
 #define RFID_HA_BASE_URL     "http://YOUR_HA_HOST:8123"
 #define RFID_HA_TOKEN        "YOUR_LONG_LIVED_ACCESS_TOKEN"
 
-/* The card that triggers the turn-off action (decimal serial number,
-   as shown by app_rfid_test when you scan it) */
+/* The cards that trigger the turn-off action (decimal serial numbers,
+   as shown by app_rfid_test when you scan them). SN_2 is optional -
+   leave 0ULL if there is no second card. */
 #define RFID_PHONE_CARD_SN   0ULL
+#define RFID_PHONE_CARD_SN_2 0ULL
 
 #define RFID_SWITCH_1   "switch.your_entity_1"
 #define RFID_SWITCH_2   "switch.your_entity_2"
