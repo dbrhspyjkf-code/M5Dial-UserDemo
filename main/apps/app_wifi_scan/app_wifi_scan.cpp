@@ -4,6 +4,9 @@
 #include "app_wifi_scan.h"
 #include "../common_define.h"
 #include <cstdlib>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
 
 
 using namespace MOONCAKE::USER_APP;
@@ -14,6 +17,15 @@ namespace
     /* Horizontal travel (px) that counts as a page-flip swipe,
        same threshold as AppSonos. */
     constexpr int SWIPE_DISTANCE = 50;
+
+    /* The two one-shot HTTPS calls run in a short-lived task pinned to
+       core 1: core 0 has no free CPU interrupt slots left once the boot
+       drivers (WiFi, RMT IR bridge, ...) are up, and mbedtls allocates
+       its RSA accelerator interrupt on whichever core first uses it -
+       on core 0 that allocation fails and IDF abort()s the whole box.
+       Core 1 still has free slots, verified on-device. */
+    constexpr uint32_t FETCH_TASK_STACK = 10240;
+    constexpr uint32_t FETCH_DEADLINE_MS = 25000; /* both clients cap at 10s */
 }
 
 
@@ -43,15 +55,65 @@ void WiFi_Scan::_fetch_deepseek()
 }
 
 
+void WiFi_Scan::_fetch_task(void* arg)
+{
+    WIFI_SCAN::FetchJob* job = (WIFI_SCAN::FetchJob*)arg;
+    if (job->what == WIFI_SCAN::FetchWhat::GLM || job->what == WIFI_SCAN::FetchWhat::BOTH)
+        job->app->_fetch_glm();
+    if (job->what == WIFI_SCAN::FetchWhat::DS || job->what == WIFI_SCAN::FetchWhat::BOTH)
+        job->app->_fetch_deepseek();
+    xSemaphoreGive(job->done);
+    vTaskDelete(nullptr);
+}
+
+
+void WiFi_Scan::_run_fetches(WIFI_SCAN::FetchWhat what)
+{
+    auto* job = new WIFI_SCAN::FetchJob{this, what, xSemaphoreCreateBinary()};
+    if (job->done == nullptr ||
+        xTaskCreatePinnedToCore(_fetch_task, "quota_fetch", FETCH_TASK_STACK,
+                                job, 5, nullptr, APP_CPU_NUM) != pdPASS)
+    {
+        /* Couldn't spawn the core-1 task - run inline as a last resort.
+           On a core-0 task this may hit the interrupt-slot abort, but
+           there is nothing better to fall back to. */
+        _log_w("fetch task spawn failed, falling back to inline");
+        if (job->what == WIFI_SCAN::FetchWhat::GLM || job->what == WIFI_SCAN::FetchWhat::BOTH)
+            _fetch_glm();
+        if (job->what == WIFI_SCAN::FetchWhat::DS || job->what == WIFI_SCAN::FetchWhat::BOTH)
+            _fetch_deepseek();
+        if (job->done != nullptr) vSemaphoreDelete(job->done);
+        delete job;
+        return;
+    }
+
+    if (xSemaphoreTake(job->done, pdMS_TO_TICKS(FETCH_DEADLINE_MS)) != pdTRUE)
+    {
+        /* Task is stuck past every client timeout - give up on it and
+           flag whatever never came back as failed. The job leaks by
+           design: the task may still hold it. */
+        _log_e("fetch task timed out");
+        if ((what == WIFI_SCAN::FetchWhat::GLM || what == WIFI_SCAN::FetchWhat::BOTH) &&
+            _data.glm_state == State::PENDING)
+            _data.glm_state = State::FAILED;
+        if ((what == WIFI_SCAN::FetchWhat::DS || what == WIFI_SCAN::FetchWhat::BOTH) &&
+            _data.ds_state == State::PENDING)
+            _data.ds_state = State::FAILED;
+        return;
+    }
+
+    vSemaphoreDelete(job->done);
+    delete job;
+}
+
+
 void WiFi_Scan::onCreate()
 {
     _log("onCreate");
 
     _render();
 
-    /* Two one-shot HTTPS calls, sequential like every other client here */
-    _fetch_glm();
-    _fetch_deepseek();
+    _run_fetches(WIFI_SCAN::FetchWhat::BOTH);
     _render();
 }
 
@@ -62,13 +124,13 @@ void WiFi_Scan::_refetch_current_page()
     {
         _data.glm_state = State::PENDING;
         _render();
-        _fetch_glm();
+        _run_fetches(WIFI_SCAN::FetchWhat::GLM);
     }
     else
     {
         _data.ds_state = State::PENDING;
         _render();
-        _fetch_deepseek();
+        _run_fetches(WIFI_SCAN::FetchWhat::DS);
     }
     _render();
 }

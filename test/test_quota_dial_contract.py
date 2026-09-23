@@ -46,6 +46,11 @@ class QuotaDialContractTests(unittest.TestCase):
         self.assertIn("SWIPE_DISTANCE", app)
         self.assertIn("wasMoved(true)", app)
         self.assertIn("getDirection()", app)
+        # TLS fetches must run pinned to core 1: core 0 has no free
+        # interrupt slots for the RSA accelerator once boot drivers are up
+        self.assertIn("xTaskCreatePinnedToCore", app)
+        self.assertIn("APP_CPU_NUM", app)
+        self.assertIn("_run_fetches", app)
         self.assertIn("enum class Page", header)
         self.assertIn("DEEPSEEK = 1", header)
         self.assertIn("Page::GLM", app)

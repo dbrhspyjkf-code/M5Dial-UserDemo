@@ -15,6 +15,8 @@
 #include "deepseek_config.h"
 #include "../utilities/deepseek_client/deepseek_client.h"
 #include "../utilities/glm_client/glm_client.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 
 
 namespace MOONCAKE
@@ -25,6 +27,7 @@ namespace MOONCAKE
         {
             enum class State { PENDING, OK, FAILED };
             enum class Page { GLM = 0, DEEPSEEK = 1 };
+            enum class FetchWhat { BOTH, GLM, DS };
 
             struct Data_t
             {
@@ -50,6 +53,8 @@ namespace MOONCAKE
                 void _render();
                 void _fetch_glm();
                 void _fetch_deepseek();
+                static void _fetch_task(void* arg);
+                void _run_fetches(WIFI_SCAN::FetchWhat what);
                 void _refetch_current_page();
 
             public:
@@ -63,5 +68,19 @@ namespace MOONCAKE
                 void onRunning();
                 void onDestroy();
         };
+    }
+
+    namespace USER_APP
+    {
+        namespace WIFI_SCAN
+        {
+            /* Pinned-fetch job shared with the core-1 helper task */
+            struct FetchJob
+            {
+                WiFi_Scan* app;
+                FetchWhat what;
+                SemaphoreHandle_t done;
+            };
+        }
     }
 }
