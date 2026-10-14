@@ -77,27 +77,18 @@ void AppTimer::_handle_touch()
     int x = _data.hal->tp.getTouchPointBuffer().x;
     int y = _data.hal->tp.getTouchPointBuffer().y;
 
-    /* Hit-test zones mirror the geometry computed in GUI_Timer::renderPage:
-       digit row centered at y=115 (measured font height at size 3), pill
-       button a fixed gap below it. Recomputed here (not read back from the
-       GUI) since AppTimer already has direct canvas access, same as every
-       other app's touch handling in this codebase. */
-    _data.hal->canvas->setTextSize(3);
-    int digit_h = _data.hal->canvas->fontHeight();
-    int digit_top_y = 115 - digit_h / 2;
-    int pill_height = 28;
-    int pill_y = digit_top_y + digit_h + 24 + pill_height / 2;
-
-    /* Digit row tap: select field (only while editable) */
+    /* 触摸分区 (与 GUI_Timer::renderPage 布局对应): 数字区 y88-140
+       (居中 104, Font0 x4), 药丸区 y158-190 (见下方) */
     if ((_data.state == State::EDIT || _data.state == State::PAUSED) &&
-        y >= digit_top_y - 10 && y <= digit_top_y + digit_h + 10)
+        y >= 88 && y <= 140)
     {
         _data.selected_field = (x < 120) ? Field::MINUTES : Field::SECONDS;
         _render();
     }
 
-    /* Pill button tap (generous fixed x zone; pill width varies with label text) */
-    if (x >= 40 && x <= 200 && y >= pill_y - pill_height / 2 - 8 && y <= pill_y + pill_height / 2 + 8)
+    /* Pill button tap (药丸 y=174 高 30 → 触摸区 y158-190, 与上方
+       信息行 138-154 分离, 避免碰到 "共 X 分钟" 就启动) */
+    if (x >= 40 && x <= 200 && y >= 158 && y <= 190)
     {
         switch (_data.state)
         {
@@ -106,7 +97,10 @@ void AppTimer::_handle_touch()
                 if (_data.remaining_seconds > 0)
                 {
                     _data.state = State::RUNNING;
+                    _data.duration_seconds = _data.remaining_seconds;
+                    _data.half_notified = false;
                     _data.last_tick_ms = millis();
+                    _data.hal->buzz.tone(2600, 60);   /* 启动音 */
                 }
                 break;
 
@@ -114,18 +108,21 @@ void AppTimer::_handle_touch()
                 _data.state = State::PAUSED;
                 _data.set_minutes = _data.remaining_seconds / 60;
                 _data.set_seconds = _data.remaining_seconds % 60;
+                _data.hal->buzz.tone(1800, 50);       /* 暂停音 */
                 break;
 
             case State::PAUSED:
                 _data.remaining_seconds = _data.set_minutes * 60 + _data.set_seconds;
                 _data.state = State::RUNNING;
                 _data.last_tick_ms = millis();
+                _data.hal->buzz.tone(2600, 50);       /* 继续音 */
                 break;
 
             case State::DONE:
                 _data.state = State::EDIT;
                 _data.blink_on = true;
                 _data.hal->buzz.noTone();
+                _data.hal->buzz.tone(2200, 80);       /* 重置音 */
                 break;
         }
         _render();
@@ -149,6 +146,17 @@ void AppTimer::_handle_tick()
             _data.last_tick_ms += 1000;
             _data.remaining_seconds -= 1;
 
+            /* 半程提醒 (借鉴参考项目): 两音上行 */
+            if (!_data.half_notified &&
+                _data.remaining_seconds > 0 &&
+                _data.remaining_seconds <= _data.duration_seconds / 2)
+            {
+                _data.half_notified = true;
+                _data.hal->buzz.tone(1800, 70);
+                delay(80);
+                _data.hal->buzz.tone(2200, 100);
+            }
+
             if (_data.remaining_seconds <= 0)
             {
                 _data.remaining_seconds = 0;
@@ -161,6 +169,12 @@ void AppTimer::_handle_tick()
                 _data.beep_on = false;
             }
 
+            _render();
+        }
+        else if (millis() - _data.last_lead_blink_ms >= 650)
+        {
+            /* 前沿段闪烁重绘 (650ms 相位) */
+            _data.last_lead_blink_ms = millis();
             _render();
         }
     }
@@ -192,16 +206,21 @@ void AppTimer::_render()
 {
     int display_minutes;
     int display_seconds;
+    float ratio;
 
     if (_data.state == State::RUNNING || _data.state == State::DONE)
     {
         display_minutes = _data.remaining_seconds / 60;
         display_seconds = _data.remaining_seconds % 60;
+        ratio = _data.duration_seconds > 0
+                    ? (float)_data.remaining_seconds / (float)_data.duration_seconds
+                    : 0.0f;
     }
     else
     {
         display_minutes = _data.set_minutes;
         display_seconds = _data.set_seconds;
+        ratio = 1.0f; /* 就绪/暂停时整环预览 */
     }
 
     int selected_field = -1;
@@ -211,8 +230,14 @@ void AppTimer::_render()
     }
 
     bool show_digits = (_data.state != State::DONE) || _data.blink_on;
+    int state_id = static_cast<int>(_data.state);
+    int total_minutes = (_data.state == State::RUNNING || _data.state == State::DONE)
+                            ? _data.duration_seconds / 60
+                            : _data.set_minutes;
 
-    _gui.renderPage(display_minutes, display_seconds, selected_field, _pill_label(), show_digits);
+    _gui.renderPage(display_minutes, display_seconds, selected_field, _pill_label(),
+                    show_digits, ratio, _data.state == State::RUNNING, state_id,
+                    total_minutes);
 }
 
 

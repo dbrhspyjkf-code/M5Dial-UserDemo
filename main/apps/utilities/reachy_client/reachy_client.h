@@ -48,4 +48,5 @@ namespace REACHY_CLIENT
     OperationResult set_backend(const char* base_url, const char* backend);
     OperationResult set_voice(const char* base_url, const char* voice);
     OperationResult restart_yrobot(const char* base_url);
+    OperationResult power_off_reachy(const char* base_url);
 }

@@ -55,6 +55,7 @@ namespace MOONCAKE
                 bool volume_dirty = false;
                 bool vad_dirty = false;
                 bool restart_confirm = false;
+                bool shutdown_confirm = false;
                 bool touch_was_down = false;
             };
         }
@@ -77,6 +78,7 @@ namespace MOONCAKE
                 void _ensure_mic_enabled();
                 void _commit_audio_changes();
                 void _restart_yrobot();
+                void _shutdown_reachy();
                 void _toggle_mic();
                 void _cycle_backend(int direction);
                 void _cycle_voice(int direction);

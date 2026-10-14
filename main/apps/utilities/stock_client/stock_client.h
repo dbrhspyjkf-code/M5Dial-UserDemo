@@ -26,7 +26,15 @@ namespace STOCK_CLIENT
     /**
      * @brief GET {base_url}/api/stocks/portfolio, parse the "items"
      * array. Returns an empty vector on any failure (unreachable,
-     * non-200, JSON parse failure, malloc failure).
+     *        non-200, JSON parse failure, malloc failure).
      */
     std::vector<StockItem> get_portfolio(const char* base_url);
+
+    /**
+     * @brief GET {base_url}/api/stocks/quotes?codes=... — 只拉指定代码的
+     *        实时行情 (轻量, 无列表/分析文本; 屏保自选股页交易时段
+     *        2s 轮询用). 返回的 StockItem 只填 code/price/chg/abs_chg,
+     *        name 为空; 失败返回空 vector, 调用方保旧值.
+     */
+    std::vector<StockItem> get_quotes(const char* base_url, const char* codes_csv);
 }

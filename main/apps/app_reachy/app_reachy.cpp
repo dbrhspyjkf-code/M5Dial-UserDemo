@@ -80,7 +80,7 @@ void AppReachy::_render()
             _gui.renderAudio(_data.audio, _data.audio_edit);
             break;
         case REACHY::SYSTEM:
-            _gui.renderSystem(_data.status);
+            _gui.renderSystem(_data.status, _data.shutdown_confirm);
             break;
         case REACHY::MODE:
             _gui.renderMode(_data.mode, _data.mode_edit, _data.restart_confirm, _data.status);
@@ -95,6 +95,7 @@ void AppReachy::_next_page(int direction)
     _data.audio_edit = REACHY::EDIT_NONE;
     _data.mode_edit = REACHY::MODE_EDIT_NONE;
     _data.restart_confirm = false;
+    _data.shutdown_confirm = false;
     int next = ((int)_data.page + direction + (int)REACHY::PAGE_COUNT) % (int)REACHY::PAGE_COUNT;
     _data.page = (REACHY::Page)next;
     if (_data.page == REACHY::AUDIO)
@@ -154,6 +155,14 @@ void AppReachy::_restart_yrobot()
 {
     auto result = REACHY_CLIENT::restart_yrobot(REACHY_BASE_URL);
     _data.status = result.ok ? "restart sent" : "restart fail";
+    _render();
+}
+
+void AppReachy::_shutdown_reachy()
+{
+    auto result = REACHY_CLIENT::power_off_reachy(REACHY_BASE_URL);
+    _data.status = result.ok ? "shutdown sent" : "shutdown fail";
+    _data.shutdown_confirm = false;
     _render();
 }
 
@@ -302,6 +311,21 @@ void AppReachy::_handle_touch()
         return;
     }
 
+    if (_data.shutdown_confirm)
+    {
+        if (_data.page == REACHY::SYSTEM && y >= 124 && y <= 170)
+        {
+            if (x >= 120)
+                _shutdown_reachy();
+            else
+            {
+                _data.shutdown_confirm = false;
+                _render();
+            }
+        }
+        return;
+    }
+
     /* Header icon = mic toggle, available on every page. The icon is
        drawn centered at (120, 27) zoomed 1.2x; give it a generous tap
        target that stays clear of the page-flip side zones (x<55/>185)
@@ -328,7 +352,7 @@ void AppReachy::_handle_touch()
             _restart_yrobot();
         else if (y >= 148 && y <= 184)
         {
-            _data.status = "shutdown locked";
+            _data.shutdown_confirm = true;
             _render();
         }
     }
@@ -377,6 +401,12 @@ void AppReachy::onRunning()
         if (_data.restart_confirm)
         {
             _data.restart_confirm = false;
+            _render();
+            return;
+        }
+        if (_data.shutdown_confirm)
+        {
+            _data.shutdown_confirm = false;
             _render();
             return;
         }

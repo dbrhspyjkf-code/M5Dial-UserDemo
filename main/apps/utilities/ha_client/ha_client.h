@@ -11,6 +11,8 @@
  * background task and an open app's task at the same time.
  */
 #pragma once
+#include <array>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -28,14 +30,105 @@ namespace HA_CLIENT
         bool ok = false;
         std::string state;   // e.g. "playing", "paused", "idle"
         std::string title;
-        std::string artist;
-        float volume = 0.0f; // 0.0 - 1.0
+        std::string artist;      // track performer
+        std::string album_artist; // album performer; MA may populate this when track artist is absent
+        std::string album;
+        std::string entity_picture;            // authenticated HA media proxy path
+        std::string media_position_updated_at; // HA ISO-8601 timestamp
+        float media_position = 0.0f;           // seconds
+        float media_duration = 0.0f;           // seconds
+        float volume = 0.0f;                   // 0.0 - 1.0
     };
 
     /**
      * @brief GET /api/states/{entity_id}
      */
     MediaPlayerState get_state(const char* base_url, const char* token, const char* entity_id);
+
+    // MA's queue response can contain complete provider metadata. Keep only
+    // the text and URI needed by the M5Dial, never the full response or art.
+    constexpr size_t MUSIC_ASSISTANT_QUEUE_MAX_ITEMS = 16;
+    constexpr size_t MUSIC_ASSISTANT_QUEUE_TITLE_BYTES = 96;
+    constexpr size_t MUSIC_ASSISTANT_QUEUE_ARTIST_BYTES = 64;
+    constexpr size_t MUSIC_ASSISTANT_QUEUE_URI_BYTES = 192;
+
+    struct MusicAssistantQueueItem
+    {
+        char title[MUSIC_ASSISTANT_QUEUE_TITLE_BYTES] = {};
+        char artist[MUSIC_ASSISTANT_QUEUE_ARTIST_BYTES] = {};
+        char uri[MUSIC_ASSISTANT_QUEUE_URI_BYTES] = {};
+    };
+
+    struct MusicAssistantQueueResult
+    {
+        bool ok = false;
+        bool truncated = false;
+        bool limited = false;
+        uint16_t total_count = 0;
+        uint8_t item_count = 0;
+        // queue_id comes from HA's music_assistant.get_queue (which only
+        // returns current/next items); it is then used against the MA
+        // server API to fetch the full queue and to jump playback.
+        char queue_id[64] = {};
+        int current_index = -1;
+        uint16_t first_index = 0;
+        std::array<MusicAssistantQueueItem, MUSIC_ASSISTANT_QUEUE_MAX_ITEMS> items{};
+
+        // Reset in place. This struct is ~5.6 KB; assigning a braced
+        // temporary of it from the app would overflow the 8 KB main task
+        // stack that previously crashed Sonos on entry.
+        void clear()
+        {
+            ok = false;
+            truncated = false;
+            limited = false;
+            total_count = 0;
+            item_count = 0;
+            queue_id[0] = '\0';
+            current_index = -1;
+            first_index = 0;
+            items.fill(MusicAssistantQueueItem{});
+        }
+    };
+
+    /**
+     * @brief Read a Music Assistant player's queue header through HA's
+     * music_assistant.get_queue action: queue_id, current_index and total
+     * item count. Full item text is NOT included (HA returns current/next
+     * only); call get_music_assistant_queue_items afterwards.
+     */
+    bool get_music_assistant_queue(const char* base_url, const char* token,
+                                   const char* entity_id, MusicAssistantQueueResult& result);
+
+    /**
+     * @brief Fetch the full queue item list from the Music Assistant server
+     * API (player_queues/items) into result.items, starting at the given
+     * absolute queue offset. result.first_index records the offset so the
+     * caller can map list rows back to absolute queue positions.
+     */
+    bool get_music_assistant_queue_items(const char* ma_api_url, const char* ma_token,
+                                         const char* queue_id, uint16_t offset,
+                                         MusicAssistantQueueResult& result);
+
+    /**
+     * @brief Jump playback to a queue position via the MA server API
+     * (player_queues/play_index), preserving the existing queue.
+     */
+    bool play_music_assistant_index(const char* ma_api_url, const char* ma_token,
+                                    const char* queue_id, int queue_index);
+
+    /**
+     * @brief Immediately play a queued Music Assistant track URI through HA's
+     * music_assistant.play_media action using enqueue: play.
+     */
+    bool play_music_assistant_item(const char* base_url, const char* token,
+                                   const char* entity_id, const char* media_uri);
+
+    /**
+     * @brief TEMPORARY diagnostic: log every media_player entity_id and
+     * friendly_name so the MA player for a speaker can be identified.
+     */
+    void log_media_player_entities(const char* base_url, const char* token);
 
     /**
      * @brief POST /api/services/{domain}/{service} with body {"entity_id": entity_id}

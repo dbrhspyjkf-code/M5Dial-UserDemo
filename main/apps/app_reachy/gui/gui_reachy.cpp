@@ -164,17 +164,29 @@ void GUI_Reachy::renderAudio(const REACHY_CLIENT::AudioState& audio,
     _canvas->pushSprite(0, 0);
 }
 
-void GUI_Reachy::renderSystem(const std::string& status)
+void GUI_Reachy::renderSystem(const std::string& status, bool shutdown_confirm)
 {
     _canvas->fillScreen(TFT_BLACK);
     _icon->pushRotateZoom(_canvas, _canvas_half_width, 27, 0, 1.2, 1.2, TFT_BLACK);
     _draw_row(_canvas, 58, "Restart", "YRobot", false);
     _draw_row(_canvas, 103, "Restart", "Reachy", false);
-    _draw_row(_canvas, 148, "Shutdown", "hold", false);
+    _draw_row(_canvas, 148, "Shutdown", "Reachy", false);
 
     _canvas->setFont(GUI_FONT_CN_SMALL);
     _canvas->setTextColor(0x8410);
     _canvas->drawCenterString(status.c_str(), 120, 192);
+
+    if (shutdown_confirm)
+    {
+        _canvas->fillSmoothRoundRect(28, 76, 184, 92, 10, 0x2104);
+        _canvas->drawCenterString("Shutdown Reachy?", 120, 92);
+        _canvas->fillSmoothRoundRect(46, 126, 58, 34, 8, 0x18c3);
+        _canvas->fillSmoothRoundRect(136, 126, 58, 34, 8, 0x3a8f);
+        _canvas->setTextColor(TFT_WHITE);
+        _canvas->drawCenterString("NO", 75, 136);
+        _canvas->drawCenterString("YES", 165, 136);
+    }
+
     _draw_quit_button(0x8410);
     _canvas->pushSprite(0, 0);
 }

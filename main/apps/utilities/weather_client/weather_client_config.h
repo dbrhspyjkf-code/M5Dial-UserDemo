@@ -4,4 +4,4 @@
  */
 #pragma once
 
-#define WEATHER_SERVER_URL "http://192.168.1.200:8766"
+#define WEATHER_SERVER_URL "http://orangepi6plus.local:8766"

@@ -20,4 +20,10 @@ set(APP_INCS
 
 
 idf_component_register(SRCS "main.cpp" ${HAL_SRCS} ${APP_SRCS}
-                    INCLUDE_DIRS "." ${HAL_INCS} ${APP_INCS})
+                    INCLUDE_DIRS "." ${HAL_INCS} ${APP_INCS}
+                    REQUIRES
+                    mqtt driver nvs_flash
+                    vfs fatfs wear_levelling
+                    lvgl LovyanGFX esp-idf-rc522 espressif__led_strip
+                    esp_http_client esp_wifi esp_event esp_netif esp_timer
+                    esp_adc mbedtls bt json)

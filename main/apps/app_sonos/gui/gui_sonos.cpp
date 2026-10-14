@@ -2,102 +2,508 @@
  * @file gui_sonos.cpp
  */
 #include "gui_sonos.h"
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 
+namespace
+{
+    constexpr int SCREEN_CENTER = 120;
+    constexpr int TITLE_X = 35;
+    constexpr int TITLE_Y = 151;
+    constexpr int TITLE_WIDTH = 170;
+    constexpr int TITLE_HEIGHT = 30;
+    constexpr int ARTIST_Y = 180;
+    constexpr int VOLUME_Y = 207;
+    // Keep the label's restore tile inside the 117px inner radius. Restoring
+    // the prior full-width strip erased the bottom progress ring before its
+    // incremental renderer had a reason to repaint it.
+    constexpr int VOLUME_REGION_X = 80;
+    constexpr int VOLUME_REGION_WIDTH = 80;
+    constexpr int VOLUME_REGION_Y = 202;
+    constexpr int VOLUME_REGION_HEIGHT = 27;
+    // Center-fixed rolling list: the selected row stays mid-screen in a
+    // large-font pill; two small-font preview rows sit above and below.
+    constexpr int QUEUE_SIDE_ROWS = 2;
+    constexpr int QUEUE_ROW_STRIDE = 38;
+    constexpr int QUEUE_CENTER_ROW_WIDTH = 208;
+    constexpr int BUTTON_Y = 120;
+    constexpr int BUTTON_REGION_Y = 100;
+    constexpr int BUTTON_REGION_SIZE = 40;
+    constexpr int BUTTON_REGION_X[3] = {40, 100, 160};
+    constexpr uint16_t BUTTON_GLYPH = 0x0000;
+
+    enum class PlaybackButton { PREVIOUS, PLAY_PAUSE, NEXT };
+
+    std::string compact_label(lgfx::v1::LGFXBase* canvas, const std::string& text, int max_width)
+    {
+        if (text.empty() || canvas->textWidth(text.c_str()) <= max_width)
+        {
+            return text;
+        }
+
+        std::string result = text;
+        constexpr const char* suffix = "...";
+        while (!result.empty() && canvas->textWidth((result + suffix).c_str()) > max_width)
+        {
+            size_t end = result.size() - 1;
+            while (end > 0 && (static_cast<unsigned char>(result[end]) & 0xC0) == 0x80)
+            {
+                --end;
+            }
+            result.erase(end);
+        }
+        return result.empty() ? std::string(suffix) : result + suffix;
+    }
+
+    void draw_playback_button(lgfx::v1::LGFXBase* canvas, int x, int y,
+                              PlaybackButton button, bool is_playing)
+    {
+        constexpr int radius = 18;
+        constexpr uint8_t alpha = 80;
+        for (int dy = -radius; dy <= radius; ++dy)
+        {
+            const int half_width = static_cast<int>(std::sqrt(radius * radius - dy * dy));
+            canvas->fillRectAlpha(x - half_width, y + dy, half_width * 2 + 1, 1, alpha, TFT_WHITE);
+        }
+
+        if (button == PlaybackButton::PREVIOUS)
+        {
+            canvas->fillRect(x - 8, y - 7, 2, 14, BUTTON_GLYPH);
+            canvas->fillTriangle(x - 6, y, x + 3, y - 7, x + 3, y + 7, BUTTON_GLYPH);
+            canvas->fillTriangle(x + 1, y, x + 9, y - 7, x + 9, y + 7, BUTTON_GLYPH);
+        }
+        else if (button == PlaybackButton::NEXT)
+        {
+            canvas->fillTriangle(x - 8, y - 7, x - 1, y, x - 8, y + 7, BUTTON_GLYPH);
+            canvas->fillTriangle(x - 4, y - 7, x + 3, y, x - 4, y + 7, BUTTON_GLYPH);
+            canvas->fillRect(x + 5, y - 7, 2, 14, BUTTON_GLYPH);
+        }
+        else if (is_playing)
+        {
+            canvas->fillRect(x - 5, y - 7, 3, 14, BUTTON_GLYPH);
+            canvas->fillRect(x + 2, y - 7, 3, 14, BUTTON_GLYPH);
+        }
+        else
+        {
+            canvas->fillTriangle(x - 4, y - 8, x - 4, y + 8, x + 8, y, BUTTON_GLYPH);
+        }
+    }
+
+    std::string display_title(const std::string& title)
+    {
+        return title.empty() ? "(nothing playing)" : title;
+    }
+
+    bool title_needs_marquee(lgfx::v1::LGFXBase* canvas, const std::string& title)
+    {
+        canvas->setFont(GUI_FONT_CN_BIG);
+        canvas->setTextSize(1.0f);
+        return canvas->textWidth(display_title(title).c_str()) > TITLE_WIDTH;
+    }
+
+    void draw_title_line(lgfx::v1::LGFXBase* canvas, const std::string& title, int offset_px)
+    {
+        const std::string raw_title = display_title(title);
+        canvas->setTextColor(TFT_WHITE);
+        canvas->setFont(GUI_FONT_CN_BIG);
+        canvas->setTextSize(1.0f);
+        const int title_width = canvas->textWidth(raw_title.c_str());
+        if (title_width <= TITLE_WIDTH)
+        {
+            canvas->drawCenterString(raw_title.c_str(), SCREEN_CENTER, TITLE_Y);
+            return;
+        }
+
+        constexpr const char* gap = "     ";
+        const std::string scrolling_text = raw_title + gap + raw_title;
+        const int cycle_width = title_width + canvas->textWidth(gap);
+        canvas->setClipRect(TITLE_X, TITLE_Y, TITLE_WIDTH, TITLE_HEIGHT);
+        canvas->drawString(scrolling_text.c_str(), TITLE_X - (offset_px % cycle_width), TITLE_Y);
+        canvas->clearClipRect();
+    }
+
+    void draw_metadata(lgfx::v1::LGFXBase* canvas, const std::string& title,
+                       const std::string& artist, int title_marquee_offset)
+    {
+        draw_title_line(canvas, title, title_marquee_offset);
+        if (artist.empty())
+        {
+            return;
+        }
+        canvas->setTextColor(TFT_WHITE);
+        canvas->setFont(GUI_FONT_CN_SMALL);
+        canvas->setTextSize(1.0f);
+        const std::string display_artist = compact_label(canvas, artist, TITLE_WIDTH);
+        canvas->drawCenterString(display_artist.c_str(), SCREEN_CENTER, ARTIST_Y);
+    }
+
+    void draw_dynamic_overlays(lgfx::v1::LGFXBase* canvas, int volume_percent,
+                               bool is_playing, bool show_controls, bool show_volume)
+    {
+        if (show_controls)
+        {
+            canvas->setTextSize(1);
+            draw_playback_button(canvas, 60, BUTTON_Y, PlaybackButton::PREVIOUS, is_playing);
+            draw_playback_button(canvas, 120, BUTTON_Y, PlaybackButton::PLAY_PAUSE, is_playing);
+            draw_playback_button(canvas, 180, BUTTON_Y, PlaybackButton::NEXT, is_playing);
+        }
+        if (show_volume)
+        {
+            canvas->setFont(GUI_FONT_CN_SMALL);
+            canvas->setTextSize(1.0f);
+            canvas->setTextColor(TFT_WHITE);
+            char volume[16];
+            snprintf(volume, sizeof(volume), "VOL %d%%", volume_percent);
+            canvas->drawCenterString(volume, SCREEN_CENTER, VOLUME_Y);
+        }
+    }
+}
 
 void GUI_Sonos::init()
 {
-}
+    // The small marquee Sprite reuses the same compact transfer buffer, which
+    // avoids any second 240×240 image allocation while cover decoding runs.
+    _marquee_sprite.setColorDepth(16);
+    _marquee_sprite.setBuffer(_restore_buffer.data(), MARQUEE_WIDTH, MARQUEE_HEIGHT);
+    _marquee_sprite_ready = _marquee_sprite.getBuffer() != nullptr;
 
+    // Queue strips share that buffer too (queue and marquee never render at
+    // the same time): 240*27 == RESTORE_BUFFER_PIXELS exactly.
+    _queue_strip.setColorDepth(16);
+    _queue_strip.setBuffer(_restore_buffer.data(), 240, QUEUE_STRIP_HEIGHT);
+    _queue_strip_ready = _queue_strip.getBuffer() != nullptr;
+}
 
 void GUI_Sonos::renderStatus(const std::string& line1, const std::string& line2)
 {
     _canvas->fillScreen(_theme_color);
-
-    _draw_top_icon();
-
+    _canvas->setFont(GUI_FONT_CN_SMALL);
     _canvas->setTextColor(TFT_WHITE);
-    _canvas->setTextSize(1);
-    _canvas->drawCenterString("SONOS", 120, 55);
-
-    _canvas->setTextSize(2);
-    int h1 = _canvas->fontHeight();
-    _canvas->drawCenterString(line1.c_str(), 120, 110 - h1 / 2);
-
-    _canvas->setTextSize(1);
-    _canvas->drawCenterString(line2.c_str(), 120, 140);
-
+    _canvas->setTextSize(1.0f);
+    _canvas->drawCenterString(compact_label(_canvas, line1, 200).c_str(), SCREEN_CENTER, 105);
+    _canvas->drawCenterString(compact_label(_canvas, line2, 200).c_str(), SCREEN_CENTER, 135);
+    _canvas->setFont(GUI_FONT_CN_BIG);
     _draw_quit_button();
     _canvas->pushSprite(0, 0);
 }
 
-
-void GUI_Sonos::renderPlaying(const std::string& title, const std::string& artist,
-                               bool isPlaying, int volumePercent)
+void GUI_Sonos::renderQueueError(const std::string& message)
 {
-    _canvas->fillScreen(_theme_color);
+    // Direct to panel; never overwrite the cover canvas (see renderQueue).
+    auto* target = _canvas->getParent();
+    target->fillScreen(_theme_color);
+    target->setFont(GUI_FONT_CN_SMALL);
+    target->setTextSize(1.0f);
+    target->setTextColor(TFT_WHITE);
+    target->drawString("QUEUE", 14, 10);
+    target->setTextColor(TFT_RED);
+    target->drawCenterString(compact_label(target, message, 210).c_str(), SCREEN_CENTER, 107);
+    target->setTextColor(0xBDF7);
+    target->drawCenterString("SWIPE RIGHT TO GO BACK", SCREEN_CENTER, 215);
+}
 
-    _draw_top_icon();
+void GUI_Sonos::renderQueueLoading()
+{
+    // Queue views draw straight to the panel: the canvas sprite must keep
+    // holding the streamed cover so returning to the player restores it.
+    auto* target = _canvas->getParent();
+    target->fillScreen(_theme_color);
+    target->setFont(GUI_FONT_CN_SMALL);
+    target->setTextSize(1.0f);
+    target->setTextColor(TFT_WHITE);
+    target->drawString("QUEUE", 14, 10);
+    target->drawCenterString("LOADING QUEUE...", SCREEN_CENTER, 107);
+    target->drawCenterString("SWIPE RIGHT TO GO BACK", SCREEN_CENTER, 215);
+}
 
-    _canvas->setTextColor(TFT_WHITE);
-    _canvas->setTextSize(1);
-    _canvas->drawCenterString("SONOS", 120, 50);
+void GUI_Sonos::resetQueueScroll(int selectedIndex)
+{
+    _queue_scroll_pos = static_cast<float>(selectedIndex);
+    _queue_scroll_target = selectedIndex;
+}
 
-    /* Title, smaller font, truncated with "..." if it doesn't fit in ~200px */
-    _canvas->setTextSize(1);
-    std::string display_title = title.empty() ? "(nothing playing)" : title;
-    while (_canvas->textWidth(display_title.c_str()) > 200 && display_title.size() > 3)
+bool GUI_Sonos::queueScrollSettled() const
+{
+    return std::fabs(static_cast<float>(_queue_scroll_target) - _queue_scroll_pos) < 0.02f;
+}
+
+void GUI_Sonos::renderQueue(const HA_CLIENT::MusicAssistantQueueResult& queue, int selectedIndex,
+                            const std::string& message)
+{
+    // Factory-style easing: the whole list glides so the selection ends up
+    // fixed at screen center (exponential ease-out, ~5 ticks to settle).
+    _queue_scroll_target = selectedIndex;
+    const float target = static_cast<float>(selectedIndex);
+    const float diff = target - _queue_scroll_pos;
+    if (diff > 0.01f || diff < -0.01f)
     {
-        display_title = display_title.substr(0, display_title.size() - 4) + "...";
+        _queue_scroll_pos += diff * 0.35f;
     }
-    _canvas->drawCenterString(display_title.c_str(), 120, 85);
-
-    /* Artist, smaller font (GUI_FONT_CN_SMALL instead of the default
-       GUI_FONT_CN_BIG — still CJK-capable, unlike LovyanGFX's tiny ASCII-only
-       Font0), below the title with more clearance */
-    _canvas->setFont(GUI_FONT_CN_SMALL);
-    _canvas->setTextColor(TFT_WHITE);
-    _canvas->setTextSize(1);
-    std::string display_artist = artist;
-    while (_canvas->textWidth(display_artist.c_str()) > 200 && display_artist.size() > 3)
+    else
     {
-        display_artist = display_artist.substr(0, display_artist.size() - 4) + "...";
+        _queue_scroll_pos = target;
     }
-    _canvas->drawCenterString(display_artist.c_str(), 120, 122);
-    _canvas->setFont(GUI_FONT_CN_BIG);
 
-    /* Prev / Play-Pause / Next buttons */
-    struct BtnSpec { int x; const char* label; };
-    BtnSpec buttons[3] = {
-        {55,  "<<"},
-        {120, isPlaying ? "||" : ">"},
-        {185, ">>"},
+    // Header and footer are static during scrolling; only the list band
+    // animates, so compose that band off-screen and push it in two strips.
+    auto* panel = _canvas->getParent();
+    panel->fillRect(0, 0, 240, QUEUE_BAND_TOP, _theme_color);
+    panel->setFont(GUI_FONT_CN_SMALL);
+    panel->setTextSize(1.0f);
+    panel->setTextColor(TFT_WHITE);
+    panel->drawString("QUEUE", 14, 10);
+
+    char count[24];
+    snprintf(count, sizeof(count), "%u/%u",
+             static_cast<unsigned>(queue.first_index + selectedIndex + 1),
+             static_cast<unsigned>(queue.total_count));
+    panel->drawRightString(count, 226, 10);
+
+    const int first = std::max(0, static_cast<int>(std::floor(_queue_scroll_pos))
+                                    - QUEUE_SIDE_ROWS - 1);
+    const int last = std::min(static_cast<int>(queue.item_count) - 1,
+                              static_cast<int>(std::ceil(_queue_scroll_pos))
+                                  + QUEUE_SIDE_ROWS + 1);
+
+    auto draw_row = [&](lgfx::v1::LGFXBase* dst, int band_top,
+                        const HA_CLIENT::MusicAssistantQueueItem& item,
+                        int row_center_y, float distance)
+    {
+        if (distance < 0.6f)
+        {
+            // Highlight pill rides with the item while it glides to center.
+            const int pill_top = row_center_y - 23;
+            dst->fillSmoothRoundRect(SCREEN_CENTER - QUEUE_CENTER_ROW_WIDTH / 2,
+                                     pill_top - band_top, QUEUE_CENTER_ROW_WIDTH, 46, 10,
+                                     TFT_WHITE);
+            dst->setFont(GUI_FONT_CN_BIG);
+            dst->setTextSize(1.0f);
+            dst->setTextColor(TFT_BLACK);
+            const std::string title = compact_label(dst, item.title, 190);
+            // Without an artist line, center the 24px title vertically in
+            // the 46px pill instead of leaving dead space below it.
+            const int title_y = item.artist[0] != '\0' ? pill_top + 2 : pill_top + 11;
+            dst->drawCenterString(title.c_str(), SCREEN_CENTER, title_y - band_top);
+            if (item.artist[0] != '\0')
+            {
+                dst->setFont(GUI_FONT_CN_SMALL);
+                dst->setTextColor(0x4208);
+                const std::string artist = compact_label(dst, item.artist, 190);
+                dst->drawCenterString(artist.c_str(), SCREEN_CENTER, pill_top + 28 - band_top);
+            }
+        }
+        else
+        {
+            dst->setFont(GUI_FONT_CN_SMALL);
+            dst->setTextSize(1.0f);
+            dst->setTextColor(distance < 1.6f ? 0xBDF7 : 0x7BEF);
+            const std::string title = compact_label(dst, item.title,
+                                                    distance < 1.6f ? 190 : 160);
+            dst->drawCenterString(title.c_str(), SCREEN_CENTER, row_center_y - 8 - band_top);
+        }
     };
 
-    int btn_y = 170;
-    int btn_height = 32;
-
-    for (int i = 0; i < 3; i++)
+    if (_queue_strip_ready)
     {
-        _canvas->setTextSize(1);
-        int text_w = _canvas->textWidth(buttons[i].label);
-        int text_h = _canvas->fontHeight();
-        int btn_width = text_w + 30;
-        if (btn_width < 44) btn_width = 44;
-
-        _canvas->fillSmoothRoundRect(buttons[i].x - btn_width / 2, btn_y - btn_height / 2,
-                                      btn_width, btn_height, btn_height / 2, TFT_WHITE);
-        _canvas->setTextColor(TFT_BLACK);
-        _canvas->drawCenterString(buttons[i].label, buttons[i].x, btn_y - text_h / 2);
+        for (int strip = 0; strip < QUEUE_STRIP_COUNT; ++strip)
+        {
+            const int band_top = QUEUE_BAND_TOP + strip * QUEUE_STRIP_HEIGHT;
+            const int band_bottom = band_top + QUEUE_STRIP_HEIGHT;
+            _queue_strip.fillScreen(_theme_color);
+            for (int index = first; index <= last; ++index)
+            {
+                const float delta = static_cast<float>(index) - _queue_scroll_pos;
+                const int row_center_y = SCREEN_CENTER + static_cast<int>(delta * QUEUE_ROW_STRIDE);
+                const float distance = std::fabs(delta);
+                const int row_top = distance < 0.6f ? row_center_y - 23 : row_center_y - 8;
+                const int row_bottom = distance < 0.6f ? row_center_y + 23 : row_center_y + 8;
+                if (row_top < band_bottom && row_bottom > band_top)
+                {
+                    draw_row(&_queue_strip, band_top, queue.items[index], row_center_y,
+                             distance);
+                }
+            }
+            _queue_strip.pushSprite(panel, 0, band_top);
+        }
+    }
+    else
+    {
+        // Fallback without the compose strip: draw straight onto the panel.
+        panel->fillRect(0, QUEUE_BAND_TOP, 240, QUEUE_STRIP_HEIGHT * QUEUE_STRIP_COUNT,
+                        _theme_color);
+        for (int index = first; index <= last; ++index)
+        {
+            const float delta = static_cast<float>(index) - _queue_scroll_pos;
+            const int row_center_y = SCREEN_CENTER + static_cast<int>(delta * QUEUE_ROW_STRIDE);
+            draw_row(panel, 0, queue.items[index], row_center_y, std::fabs(delta));
+        }
     }
 
-    /* Volume readout, below the buttons */
-    char vol_buf[16];
-    snprintf(vol_buf, sizeof(vol_buf), "VOL %d%%", volumePercent);
-    _canvas->setTextColor(TFT_WHITE);
-    _canvas->setTextSize(1);
-    _canvas->drawCenterString(vol_buf, 120, 198);
+    panel->fillRect(0, QUEUE_BAND_TOP + QUEUE_STRIP_HEIGHT * QUEUE_STRIP_COUNT, 240,
+                    240 - QUEUE_BAND_TOP - QUEUE_STRIP_HEIGHT * QUEUE_STRIP_COUNT,
+                    _theme_color);
+    if (!message.empty())
+    {
+        panel->setFont(GUI_FONT_CN_SMALL);
+        panel->setTextSize(1.0f);
+        panel->setTextColor(TFT_RED);
+        panel->drawCenterString(compact_label(panel, message, 210).c_str(),
+                                SCREEN_CENTER, 214);
+    }
+}
 
-    _draw_quit_button();
+void GUI_Sonos::renderPlaying(const std::string& /*title*/, const std::string& /*artist*/,
+                              bool hasAlbumArt, bool /*isPlaying*/, int /*volumePercent*/)
+{
+    // The canvas stays the pristine source layer for region restoration.
+    if (!hasAlbumArt)
+    {
+        _canvas->fillScreen(_theme_color);
+    }
+}
+
+void GUI_Sonos::_restoreCanvasRegion(int x, int y, int width, int height)
+{
+    if (width <= 0 || height <= 0 || width > SCREEN_SIZE ||
+        width * height > RESTORE_BUFFER_PIXELS)
+    {
+        return;
+    }
+
+    const auto* source = static_cast<const uint16_t*>(_canvas->getBuffer());
+    for (int row = 0; row < height; ++row)
+    {
+        std::copy_n(source + (y + row) * SCREEN_SIZE + x, width,
+                    _restore_buffer.data() + row * width);
+    }
+    _canvas->getParent()->pushImage(x, y, width, height, _restore_buffer.data());
+}
+
+void GUI_Sonos::_drawProgressRing(lgfx::v1::LGFXBase* canvas, float positionSeconds,
+                                  float durationSeconds, bool reset)
+{
+    if (durationSeconds <= 0.0f)
+    {
+        _last_progress_ratio = -1.0f;
+        _last_progress_duration = 0.0f;
+        return;
+    }
+
+    const float ratio = std::max(0.0f, std::min(1.0f, positionSeconds / durationSeconds));
+    constexpr int ring_inner_radius = 117;
+    constexpr int ring_outer_radius = 120;
+    constexpr float ring_start_angle = -90.0f;
+    const bool redraw_base = reset || _last_progress_ratio < 0.0f ||
+                             std::fabs(_last_progress_duration - durationSeconds) > 0.01f ||
+                             ratio < _last_progress_ratio;
+
+    if (redraw_base)
+    {
+        canvas->fillArc(SCREEN_CENTER, SCREEN_CENTER, ring_inner_radius, ring_outer_radius,
+                        ring_start_angle, ring_start_angle + 360.0f, 0x5AEB);
+        if (ratio > 0.0f)
+        {
+            canvas->fillArc(SCREEN_CENTER, SCREEN_CENTER, ring_inner_radius, ring_outer_radius,
+                            ring_start_angle, ring_start_angle + ratio * 360.0f, TFT_WHITE);
+        }
+    }
+    else if (ratio > _last_progress_ratio)
+    {
+        canvas->fillArc(SCREEN_CENTER, SCREEN_CENTER, ring_inner_radius, ring_outer_radius,
+                        ring_start_angle + _last_progress_ratio * 360.0f,
+                        ring_start_angle + ratio * 360.0f, TFT_WHITE);
+    }
+
+    _last_progress_ratio = ratio;
+    _last_progress_duration = durationSeconds;
+}
+
+void GUI_Sonos::renderPlayingWithOverlay(const std::string& title, const std::string& artist,
+                                         bool hasAlbumArt, bool isPlaying, int volumePercent,
+                                         float positionSeconds, float durationSeconds,
+                                         bool showControls, bool showVolume,
+                                         int titleMarqueeOffset)
+{
+    renderPlaying(title, artist, hasAlbumArt, isPlaying, volumePercent);
     _canvas->pushSprite(0, 0);
+    auto* display = _canvas->getParent();
+    draw_metadata(display, title, artist, titleMarqueeOffset);
+    _drawProgressRing(display, positionSeconds, durationSeconds, true);
+    draw_dynamic_overlays(display, volumePercent, isPlaying, showControls, showVolume);
+    _controls_were_drawn = showControls;
+    _volume_was_drawn = showVolume;
+    _last_button_is_playing = isPlaying;
+    _last_volume_percent = volumePercent;
+}
+
+void GUI_Sonos::renderBottomOverlay(int volumePercent, bool isPlaying,
+                                    float positionSeconds, float durationSeconds,
+                                    bool showControls, bool showVolume)
+{
+    const bool refresh_controls = showControls != _controls_were_drawn ||
+                                  (showControls && isPlaying != _last_button_is_playing);
+    const bool refresh_volume = showVolume != _volume_was_drawn ||
+                                (showVolume && volumePercent != _last_volume_percent);
+    if (refresh_controls)
+    {
+        for (int i = 0; i < 3; ++i)
+        {
+            _restoreCanvasRegion(BUTTON_REGION_X[i], BUTTON_REGION_Y,
+                                 BUTTON_REGION_SIZE, BUTTON_REGION_SIZE);
+        }
+    }
+    if (refresh_volume)
+    {
+        _restoreCanvasRegion(VOLUME_REGION_X, VOLUME_REGION_Y,
+                             VOLUME_REGION_WIDTH, VOLUME_REGION_HEIGHT);
+    }
+
+    auto* display = _canvas->getParent();
+    _drawProgressRing(display, positionSeconds, durationSeconds, false);
+    if (refresh_controls || refresh_volume)
+    {
+        draw_dynamic_overlays(display, volumePercent, isPlaying,
+                              showControls && refresh_controls, showVolume && refresh_volume);
+    }
+    _controls_were_drawn = showControls;
+    _volume_was_drawn = showVolume;
+    _last_button_is_playing = isPlaying;
+    _last_volume_percent = volumePercent;
+}
+
+bool GUI_Sonos::titleNeedsMarquee(const std::string& title)
+{
+    return title_needs_marquee(_canvas, title);
+}
+
+void GUI_Sonos::renderTitleMarquee(const std::string& title, int offsetPx)
+{
+    if (!_marquee_sprite_ready)
+    {
+        _restoreCanvasRegion(TITLE_X, TITLE_Y - 3, TITLE_WIDTH, TITLE_HEIGHT);
+        draw_title_line(_canvas->getParent(), title, offsetPx);
+        return;
+    }
+
+    const auto* source = static_cast<const uint16_t*>(_canvas->getBuffer());
+    auto* destination = static_cast<uint16_t*>(_marquee_sprite.getBuffer());
+    for (int row = 0; row < MARQUEE_HEIGHT; ++row)
+    {
+        std::copy_n(source + (TITLE_Y - 3 + row) * SCREEN_SIZE + TITLE_X,
+                    TITLE_WIDTH, destination + row * TITLE_WIDTH);
+    }
+
+    const std::string raw_title = display_title(title);
+    constexpr const char* gap = "     ";
+    _marquee_sprite.setTextColor(TFT_WHITE);
+    _marquee_sprite.setFont(GUI_FONT_CN_BIG);
+    _marquee_sprite.setTextSize(1.0f);
+    const int cycle_width = _marquee_sprite.textWidth(raw_title.c_str()) +
+                            _marquee_sprite.textWidth(gap);
+    _marquee_sprite.setClipRect(0, 0, TITLE_WIDTH, TITLE_HEIGHT);
+    _marquee_sprite.drawString((raw_title + gap + raw_title).c_str(),
+                               -(offsetPx % cycle_width), 3);
+    _marquee_sprite.clearClipRect();
+    _marquee_sprite.pushSprite(_canvas->getParent(), TITLE_X, TITLE_Y - 3);
 }

@@ -17,10 +17,12 @@
 #include "apps/app_factory_test/app_factory_test.h"
 #include "apps/utilities/wifi_connect_wrap/wifi_connect_wrap.h"
 #include "apps/utilities/ha_client/ha_client.h"
+#include "apps/utilities/ir_bridge/ir_bridge.h"
 #include "apps/utilities/rfid_service/rfid_service.h"
 #include "apps/utilities/rfid_service/rfid_service_config.h"
 #include "apps/utilities/idle_screen/idle_screen.h"
 #include "apps/utilities/ntp_sync/ntp_sync.h"
+#include "apps/utilities/led_matrix/led_matrix.h"
 
 #define delay(ms) vTaskDelay(pdMS_TO_TICKS(ms))
 
@@ -40,7 +42,12 @@ extern "C" void app_main(void)
     WIFI_CONNECT::connect(RFID_WIFI_SSID, RFID_WIFI_PASSWORD, 8000);
     NTP_SYNC::sync_rtc_time(&hal, 30000);
     HA_CLIENT::init();
+    IR_BRIDGE::init();
     RFID_SERVICE::init(&hal);
+
+    /* PORT A 40x8 WS2812 灯阵通知器: STOCK ticker / NEW EMAIL / 待机时钟.
+       懒初始化, 不需要显示时完全不动 RMT; 见 led_matrix.h 头注释. */
+    LED_MATRIX::init();
 
 /* Check factory test mode */
 #ifdef ENABLE_FACTORY_TEST

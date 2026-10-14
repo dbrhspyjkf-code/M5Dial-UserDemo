@@ -1,0 +1,12 @@
+# All server configs (HA :8123, hermes :8766, email :8768) now use mDNS
+# hostnames (*.local). lwIP must send mDNS queries for those to resolve.
+CONFIG_LWIP_DNS_SUPPORT_MDNS_QUERIES=y
+
+# Music Assistant artwork is served by an external HTTPS endpoint that sends
+# full TLS records. Keep a 16KB RX maximum for compatibility, but allocate
+# RX/TX buffers only while in use and release handshake data immediately.
+CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN=16384
+CONFIG_MBEDTLS_DYNAMIC_BUFFER=y
+CONFIG_MBEDTLS_DYNAMIC_FREE_CONFIG_DATA=y
+CONFIG_MBEDTLS_DYNAMIC_FREE_CA_CERT=y
+# CONFIG_MBEDTLS_SSL_KEEP_PEER_CERTIFICATE is not set

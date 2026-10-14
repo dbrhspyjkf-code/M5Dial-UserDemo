@@ -405,4 +405,10 @@ namespace REACHY_CLIENT
     {
         return _request_json(base_url, "/api/system/restart", HTTP_METHOD_POST, "");
     }
+
+    OperationResult power_off_reachy(const char* base_url)
+    {
+        return _request_json(base_url, "/api/system/power", HTTP_METHOD_POST,
+                             "{\"action\":\"poweroff\"}");
+    }
 }

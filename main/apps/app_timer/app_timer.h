@@ -32,6 +32,12 @@ namespace MOONCAKE
 
                 /* Live countdown value while RUNNING/PAUSED/DONE */
                 int remaining_seconds = 300;
+                /* 本次计时的总时长 (启动时锁定), 驱动彩色环比率 */
+                int duration_seconds = 300;
+                /* 半程提醒 (借鉴参考项目): 剩余过半时响两音 */
+                bool half_notified = false;
+                /* 运行中前沿段闪烁的重绘节拍 */
+                uint32_t last_lead_blink_ms = 0;
 
                 uint32_t last_tick_ms = 0;
                 uint32_t last_blink_ms = 0;

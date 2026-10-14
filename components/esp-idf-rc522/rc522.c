@@ -28,6 +28,7 @@ static esp_err_t rc522_i2c_send(rc522_handle_t rc522, uint8_t* buffer, uint8_t l
 static esp_err_t rc522_i2c_receive(rc522_handle_t rc522, uint8_t* buffer, uint8_t length, uint8_t addr);
 
 static void rc522_task(void* arg);
+static void rc522_soft_reinit(rc522_handle_t rc522);
 
 static esp_err_t rc522_write_n(rc522_handle_t rc522, uint8_t addr, uint8_t n, uint8_t *data)
 {
@@ -137,7 +138,7 @@ static esp_err_t rc522_antenna_on(rc522_handle_t rc522)
         }
     }
 
-    return rc522_write(rc522, 0x26, 0x60); // 43dB gain
+    return rc522_write(rc522, 0x26, 0x70); // 48dB gain (max) - weak-coupling taps
 }
 
 rc522_config_t* rc522_clone_config(rc522_config_t* config)
@@ -413,7 +414,15 @@ static uint8_t* rc522_request(rc522_handle_t rc522, uint8_t* res_n)
     uint8_t* result = NULL;
     rc522_write(rc522, 0x0D, 0x07);
 
-    uint8_t req_mode = 0x26;
+    /* WUPA (0x52), not REQA (0x26): after reading a UID this driver
+       sends HLTA, which parks the tag in HALT state. A HALTED tag
+       never answers REQA - so a phone that stayed (or lingered in a
+       weak-coupling zone) near the always-on field after a previous
+       scan became permanently invisible to the poller until it fully
+       lost power ("sometimes the tap works, sometimes nothing at
+       all"). WUPA wakes both IDLE and HALT tags; response is the
+       same ATQA. */
+    uint8_t req_mode = 0x52;
     result = rc522_card_write(rc522, 0x0C, &req_mode, 1, res_n);
 
     if(*res_n * 8 != 0x10) {
@@ -494,15 +503,7 @@ esp_err_t rc522_start(rc522_handle_t rc522)
         }
         // ------- End of RW test --------
 
-        rc522_write(rc522, 0x01, 0x0F);
-        rc522_write(rc522, 0x2A, 0x8D);
-        rc522_write(rc522, 0x2B, 0x3E);
-        rc522_write(rc522, 0x2D, 0x1E);
-        rc522_write(rc522, 0x2C, 0x00);
-        rc522_write(rc522, 0x15, 0x40);
-        rc522_write(rc522, 0x11, 0x3D);
-
-        rc522_antenna_on(rc522);
+        rc522_soft_reinit(rc522);
 
         rc522->initialized = true;
 
@@ -663,9 +664,46 @@ static esp_err_t rc522_i2c_receive(rc522_handle_t rc522, uint8_t* buffer, uint8_
     return i2c_master_write_read_device(rc522->config->i2c.port, RC522_I2C_ADDRESS, &addr, 1, buffer, length, rc522->config->i2c.rw_timeout_ms / portTICK_PERIOD_MS);
 }
 
+/* ---------- ESD / register-corruption self-healing -------------
+ * Phones tapped against the reader coil deliver static discharges
+ * that can silently clear the MFRC522's TxControlReg antenna bits
+ * (or otherwise scramble its front-end): I2C keeps answering, the
+ * task keeps polling, but no tag is ever seen again until reboot.
+ * The scan task therefore re-verifies the RF path every few seconds
+ * and re-runs the init sequence when it has been lost. */
+static void rc522_soft_reinit(rc522_handle_t rc522)
+{
+    rc522_write(rc522, 0x01, 0x0F); /* soft reset, also clears power-down */
+    vTaskDelay(50 / portTICK_PERIOD_MS);
+    rc522_write(rc522, 0x2A, 0x8D);
+    rc522_write(rc522, 0x2B, 0x3E);
+    rc522_write(rc522, 0x2D, 0x1E);
+    rc522_write(rc522, 0x2C, 0x00);
+    rc522_write(rc522, 0x15, 0x40);
+    rc522_write(rc522, 0x11, 0x3D);
+    rc522_antenna_on(rc522);
+}
+
+#define RC522_RF_HEALTH_INTERVAL_MS 5000
+
+static void rc522_rf_health_check(rc522_handle_t rc522)
+{
+    uint8_t tx = rc522_read(rc522, 0x14); /* TxControlReg: bit0/1 = Tx1/Tx2 RF enable */
+    if((tx & 0x03) == 0x03) {
+        return; /* RF path healthy */
+    }
+
+    ESP_LOGW(TAG, "RF path lost (TxControlReg=0x%02x, fw=0x%02x) - re-initializing",
+             tx, rc522_firmware(rc522));
+    rc522_soft_reinit(rc522);
+    ESP_LOGW(TAG, "after heal TxControlReg=0x%02x", rc522_read(rc522, 0x14));
+}
+
 static void rc522_task(void* arg)
 {
     rc522_handle_t rc522 = (rc522_handle_t) arg;
+    TickType_t last_health_check = xTaskGetTickCount();
+    const TickType_t health_interval_ticks = RC522_RF_HEALTH_INTERVAL_MS / portTICK_PERIOD_MS;
 
     while(rc522->running) {
         if(! rc522->scanning) {
@@ -696,6 +734,11 @@ static void rc522_task(void* arg)
         }
 
         vTaskDelay(delay_interval_ms / portTICK_PERIOD_MS);
+
+        if(xTaskGetTickCount() - last_health_check >= health_interval_ticks) {
+            last_health_check = xTaskGetTickCount();
+            rc522_rf_health_check(rc522);
+        }
     }
 
     vTaskDelete(NULL);

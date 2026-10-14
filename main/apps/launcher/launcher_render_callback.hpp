@@ -26,7 +26,7 @@
 #define ICON_TAG_UP_OFFSET          -24
 #define ICON_TAG_DOWN_OFFSET        0
 
-#define ICON_NUM                    10
+#define ICON_NUM                    11
 
 
 /* Strucut to hold icon value */
@@ -51,9 +51,10 @@ static std::array<uint32_t, ICON_NUM> icon_color_list = {
     0xEB8429,
     0x04A279,
     0x008CD6,
-    0x5D7BA2,
+    0x008C3E, /* ANSWER BOOK: 565 编码的蓝紫 #8B87F0, 与位图底色一致 */
     0xB565F3,
-    0xFF6FAE
+    0xFF6FAE,
+    0x7B61FF
     // 0x000000
 };
 /* Icon tag */
@@ -65,9 +66,10 @@ static std::array<std::string, ICON_NUM * 2> icon_tag_list = {
     "DEEPSEEK", "",
     "EMAIL", "",
     "REACHY", "",
-    "STOCK", "",
+    "ANSWER", "BOOK",
     "TIMER", "",
-    "SONOS", ""
+    "SONOS", "",
+    "HOME", "POD"
 };
 /* Icon pic */
 static std::array<const uint16_t*, ICON_NUM> icon_pic_list = {
@@ -78,9 +80,10 @@ static std::array<const uint16_t*, ICON_NUM> icon_pic_list = {
     image_data_icon_deepseek,
     image_data_icon_email,
     image_data_icon_reachy,
-    image_data_icon_stock,
+    image_data_icon_answer,
     image_data_icon_timer,
-    image_data_icon_sonos
+    image_data_icon_sonos,
+    image_data_icon_homepod
 };
 /* Sprite to render icon with transparency */
 static LGFX_Sprite icon_sprite_list[ICON_NUM];
@@ -125,14 +128,33 @@ struct LauncherRender_CB_t : public SMOOTH_MENU::SimpleMenuCallback_t
                 x = (menuItemList[i]->x - 120) * icon_r / 120 + 120;
                 y = (menuItemList[i]->y - 120) * icon_r / 120 + 120;
 
-                if (i == selector.targetItem)
+                const bool is_selected = i == selector.targetItem;
+                /* 注意: LovyanGFX 对裸 uint32 颜色按画布原生 565 解释
+                   (不做 888 转换), 传入值需预先按 565 编码.
+                   i==7 (ANSWER BOOK) 的 0x008C3E 解码 = 蓝紫 #8B87F0,
+                   与位图烘焙的圆盘底色逐位相同, 位图硬边不可见 */
+                _canvas->fillSmoothCircle(
+                    x, y,
+                    is_selected ? selector.width + ICON_SELECTED_R_OFFSET : ICON_RADIUS,
+                    icon_list[i].color
+                );
+
+                if (i == 10)
                 {
-                    _canvas->fillSmoothCircle(x, y, selector.width + ICON_SELECTED_R_OFFSET, icon_list[i].color);
+                    // HomePod is deliberately word-mark only: no bitmap icon.
+                    _canvas->setFont(GUI_FONT_CN_SMALL);
+                    _canvas->setTextSize(is_selected ? 1.1f : 1.0f);
+                    _canvas->setTextColor(TFT_WHITE);
+                    // drawCenterString uses y as the glyph top, so lift it
+                    // by half the glyph height to center it in the old icon.
+                    _canvas->drawCenterString("POD", x, y - (is_selected ? 9 : 8));
+                }
+                else if (is_selected)
+                {
                     icon_sprite_list[i].pushRotateZoom(_canvas, x, y, 0, 1.1, 1.1, TFT_BLACK);
                 }
                 else
                 {
-                    _canvas->fillSmoothCircle(x, y, ICON_RADIUS, icon_list[i].color);
                     icon_sprite_list[i].pushRotateZoom(_canvas, x, y, 0, 1, 1, TFT_BLACK);
                 }
             }

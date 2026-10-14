@@ -26,7 +26,12 @@
 #include "../app_ble_server/app_ble_server.h"
 #include "../app_timer/app_timer.h"
 #include "../app_sonos/app_sonos.h"
+#include "../app_homepod/app_homepod.h"
 #include "../utilities/weather_client/weather_client.h"
+#include "../utilities/agenda_client/agenda_client.h"
+#include "../utilities/indices_client/indices_client.h"
+#include "../utilities/stock_client/stock_client.h"
+#include "../utilities/market_client/market_client.h"
 #include "../utilities/email_client/email_client.h"
 #include "../app_ble_server/email_config.h"
 
@@ -51,8 +56,31 @@ namespace MOONCAKE
 
                 uint32_t screensaver_started_ms = 0;
 
+                /* 多页屏保 (环形顺序 0→1→2→3→0): 0 = 时钟页,
+                   1 = 股指页, 2 = 自选股页, 3 = 市场概览页 (后三者为
+                   SONOS 切歌风格列表). 交互 (2026-10-14 下午需求):
+                   触摸左右滑动 = 切页; 旋钮 = 列表页内选择 (时钟页旋钮
+                   无操作); 按钮退出; 点按不再退出. 由 _screensaver_tick
+                   写, _screensaver_render 读, 两者都在 launcher 任务上,
+                   无需锁. */
+                int screensaver_page = 0;
+                static constexpr int SCREENSAVER_PAGES = 4;
+                /* 列表页选中行 (SONOS 风格中心固定列表的选中项);
+                   screensaver_list_pos 为缓动浮点位置, <0 表示下次渲染
+                   直接吸附到选中项 (切页/进入时); launcher 任务私有 */
+                int screensaver_list_selection = 0;
+                float screensaver_list_pos = -1.0f;
+                /* 编码器切页余数累加: 本编码器 1 挡 = 2 个计数 (hal 回调
+                   同用 getCount()/2 换算), 而主循环轮询极快, 一挡会被拆
+                   成多次 +1 - 若按原始计数切页, 一挡会连切两页转回原页.
+                   累加到满整挡才切页, 余数留到下次. */
+                int screensaver_encoder_pending = 0;
+
                 /* Screensaver data: weather (slow poll) + unread mail
-                   (faster poll, drives the blue ring + mail icon).
+                   (faster poll, drives the mail icon) + GLM 5h quota
+                   (feeds the PORT A LED idle display and the screensaver
+                   edge usage ring) + agenda (next Apple event/reminder
+                   line, slow poll).
                    Fetched by _data_worker_task - NEVER on the launcher
                    task: on a degraded WiFi link lwip send() can block
                    for minutes (esp_http timeout_ms only covers reads),
@@ -62,9 +90,35 @@ namespace MOONCAKE
                 uint32_t weather_last_poll_ms = 0;
                 int mail_unread = 0;
                 uint32_t mail_last_poll_ms = 0;
+                uint32_t glm_last_poll_ms = 0;
+                /* GLM 5h 窗口剩余百分比 (0-100), -1 = 尚无数据.
+                   由 _data_worker_task 写入, 屏保渲染读取 (边缘用量环). */
+                int glm_5h_remaining_pct = -1;
+                /* 下一个 Apple 行程/提醒 (显示文本, 空串 = 无事项). */
+                AGENDA_CLIENT::AgendaInfo agenda;
+                uint32_t agenda_last_poll_ms = 0;
+                /* 国内股指 (屏保股指页), 由 worker 写, 渲染读. */
+                INDICES_CLIENT::IndicesInfo indices;
+                uint32_t indices_last_poll_ms = 0;
+                /* 自选股 (屏保第三页, hermes /api/stocks/portfolio),
+                   由 worker 写, 渲染读. 空且 ok=false = 拉取失败. */
+                std::vector<STOCK_CLIENT::StockItem> watchlist;
+                bool watchlist_ok = false;
+                uint32_t watchlist_last_poll_ms = 0;
+                /* 市场概览 (屏保第四页: 比特币/黄金/美元人民币/布油). */
+                MARKET_CLIENT::MarketInfo market;
+                uint32_t market_last_poll_ms = 0;
                 /* Set by the launcher to request an immediate poll at
                    screensaver entry; cleared by the worker. */
                 volatile bool force_poll = false;
+                /* 自选股页快速行情 (2026-10-14 需求):
+                   watchlist_refresh_now: 进入自选股页时置位, worker 立即
+                     全量拉一次 (列表+行情), 清除由 worker 完成;
+                   want_fast_quotes: 交易时段 (周一至周五 9:30-11:30 /
+                     13:00-15:00) 且屏保停留在自选股页时由 tick 置位,
+                     worker 每 2s 只刷价格 (轻量 /quotes 端点). */
+                volatile bool watchlist_refresh_now = false;
+                volatile bool want_fast_quotes = false;
             };
         }
 
@@ -83,6 +137,28 @@ namespace MOONCAKE
 
                 void _screensaver_tick();
                 void _screensaver_render();
+                /* 多页屏保: 公共背景 (夜空/星点/邮件图标; GLM 环仅时钟页) */
+                void _screensaver_draw_backdrop(int mail_unread);
+                void _screensaver_render_clock(const struct tm& time_now,
+                                               const WEATHER_CLIENT::WeatherInfo& weather,
+                                               int mail_unread, int glm_5h_pct,
+                                               const std::string& agenda_text);
+                void _screensaver_render_indices(const INDICES_CLIENT::IndicesInfo& indices,
+                                                 int mail_unread, int glm_5h_pct);
+                void _screensaver_render_watchlist(const std::vector<STOCK_CLIENT::StockItem>& watchlist,
+                                                   int mail_unread, int glm_5h_pct);
+                void _screensaver_render_market(const MARKET_CLIENT::MarketInfo& market,
+                                                int mail_unread, int glm_5h_pct);
+                /* 行情行列表 (股指/自选股/市场页共用): SONOS 切歌风格
+                   中心固定列表 —— 选中项白色圆角药丸高亮滑到屏幕中心
+                   (指数缓出), 邻近行暗色上下排开, 底部 n/m 计数 */
+                struct QuoteRow
+                {
+                    char name[24];   /* UTF-8, ≤7 个 CJK */
+                    char price[16];  /* 预格式化字符串 */
+                    float pct;       /* 带符号百分比 */
+                };
+                void _screensaver_draw_quote_rows(const std::vector<QuoteRow>& rows, int selection);
 
                 /* Guards Data_t::weather / mail_* across the worker task
                    and the renderer. */
