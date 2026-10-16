@@ -1,9 +1,18 @@
 /**
  * @file rfid_service.h
- * @brief Boot-time singleton that owns the RC522 reader for the whole
- * device's lifetime (not tied to any app's onCreate/onDestroy). Tapping
- * the configured phone card triggers a Home Assistant turn-off action
- * regardless of which app, if any, is currently open.
+ * @brief Boot-time singleton that owns the RC522 scanner for the whole
+ * device's lifetime (not tied to any app's onCreate/onDestroy).
+ *
+ * Two card actions ride on the same scan event loop:
+ *  1. Phone-card tap -> Home Assistant turn-off (regardless of which
+ *     app, if any, is open).
+ *  2. On-demand card write, armed by app_rfid_test's WRITE page via
+ *     request_write() - executed inside the scan event handler, where
+ *     the PICC is already selected (MIFARE auth / NTAG page write).
+ *
+ * Backed by the abobija/rc522 component v3.5.2 (components/abobija-rc522)
+ * with a custom driver handle that reuses the shared I2C0 bus the HAL
+ * installed at boot (no second i2c_driver_install on the same port).
  */
 #pragma once
 #include <cstdint>
@@ -12,35 +21,44 @@
 
 namespace RFID_SERVICE
 {
+    constexpr int WRITE_PAYLOAD_SIZE = 16;
+
     /**
-     * @brief Create and start the RC522 reader, register the scan event
+     * @brief Create and start the RC522 scanner, register the scan event
      * handler. Call exactly once, at boot, before the launcher starts.
      */
     void init(HAL::HAL* hal);
 
     /**
      * @brief The most recently scanned card's serial number this boot,
-     * or 0 if nothing has been scanned yet.
+     * or 0 if nothing has been scanned yet. Same packing as the old
+     * driver (CL1 5-byte block incl. BCC) so configured phone-card SNs
+     * keep matching.
      */
     uint64_t last_scanned_sn();
 
     /**
-     * @brief Shared reader handle for app-level tag operations (probe /
-     *        write / read). Always call pause_scan() first - the
-     *        background scan task and manual tag commands must not
-     *        drive the RC522 at the same time.
+     * @brief Arm a card write: the next tag that enters the field gets
+     * the payload written (MIFARE Classic -> block 4 with transport
+     * key A; NTAG/Ultralight -> user pages), then read-back verified.
+     * The result lands in the write_* getters; armed state clears.
      */
-    rc522_handle_t reader();
+    void request_write(const uint8_t payload[WRITE_PAYLOAD_SIZE]);
 
     /**
-     * @brief Pause the background scan task. Blocks ~200ms so an
-     *        in-flight poll cycle finishes before the caller starts
-     *        issuing raw tag commands on the shared handle.
+     * @brief Disarm a pending write (e.g. leaving the WRITE page).
      */
-    void pause_scan();
+    void cancel_write_request();
 
     /**
-     * @brief Resume the background scan task after pause_scan().
+     * @brief True once the armed write finished (success or failure).
+     * clear_write_result() resets it.
      */
-    void resume_scan();
+    bool write_result_ready();
+
+    bool write_ok();                     /* last write verified */
+    const char* write_detail_line1();    /* e.g. "MIFARE 1K block 4" or failure reason */
+    const char* write_detail_line2();    /* e.g. "SN: 1234..." */
+
+    void clear_write_result();
 }
