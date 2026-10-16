@@ -112,6 +112,16 @@ python3 test/test_reachy_dial_contract.py
 - 2026-09-23 reboot fix (commit `db9fd4f`): with the ir_bridge boot init (RMT TX+RX), core 0 has ZERO free CPU interrupt slots, and the first mbedtls RSA op abort()s (`Failed to allocate RSA interrupt 261`). On-device probe: core 0 ret=261, core 1 ret=0. The app's HTTPS fetches now run in a task pinned to APP_CPU (core 1). NOTE for every future HTTPS caller: any TLS from a core-0 task will hit the same abort while the IR bridge holds its RMT channels - pin to core 1 or make the IR channels lazy (create/delete per use) before adding more core-0 interrupts.
 - Known noise: each app close may report `launcher: memory leak: 0-776` - variable size matches TCP TIME_WAIT residue of the two direct HTTPS connections, not a deterministic code leak (a constant leak would be identical every session). Free mem stays ~83KB.
 
+## RFID App: READ + WRITE Two Pages (2026-10-16)
+
+- `app_rfid_test` (launcher slot 2) is now a two-page tool: horizontal swipe (same gesture as the screensaver) flips READ / WRITE; encoder button quits. Both pages share a top READ|WRITE pill tab.
+- READ page is unchanged behavior: mirrors `RFID_SERVICE::last_scanned_sn()` from the always-on boot scan service.
+- WRITE page writes a fixed 16-byte payload (`WRITE_TEXT`, default "M5Dial") when a card is placed: SAK-dispatched via the new `rc522_tag_probe()` - MIFARE Classic (SAK 0x08/0x18) authenticates with factory transport key A and writes block 4 (first data block of sector 1; never block 0 or a sector trailer), NTAG/Ultralight (SAK 0x00/0x11) writes pages 4-7. Read-back verify before the green WRITE OK badge; unsupported SAKs (e.g. DESFire 0x20) are reported, not written.
+- Driver additions in `components/esp-idf-rc522`: `rc522_tag_probe` (WUPA -> anticoll -> SELECT, returns UID+SAK, leaves tag selected), `rc522_mfc_auth/_write_block/_read_block`, `rc522_ntag_write_page/_read`. CRCs are appended in software via the RC522 CRC coprocessor (TxModeReg stays reset, same convention as the HLTA frame) - the scan path never SELECTs, so writing could not reuse it.
+- CONCURRENCY RULE: the boot scan task polls the RC522 every 125ms; raw tag commands must only run through `RFID_SERVICE::pause_scan()` (pauses + waits 200ms for the in-flight poll to finish) ... `resume_scan()`. The write app holds the pause while on the WRITE page except during the 3s result window; onDestroy is a safety net that always resumes. While paused, phone-card tap-to-turn-off is naturally inactive.
+- Same-card debounce: after a successful/failed write the SN is remembered; the IDLE probe skips rewriting until the field is seen empty once (otherwise the 3s result->IDLE loop would rewrite + double-beep forever while the card stays on the reader).
+- Not yet verified on device (build-only, `idf.py build` OK 2026-10-16): needs a real MIFARE Classic card and an NTAG21x tag for on-hardware validation.
+
 ## Security
 
 - Do not write Home Assistant tokens, WiFi passwords, or other secrets into this file, tests, logs, commits, or Codex memory.

@@ -73,6 +73,15 @@ typedef struct {
     uint64_t serial_number;
 } rc522_tag_t;
 
+/* Tag info filled by rc522_tag_probe(). The SAK byte tells the tag
+   family apart: 0x08 = MIFARE Classic 1K, 0x18 = MIFARE Classic 4K,
+   0x00 = NTAG21x / MIFARE Ultralight family. */
+typedef struct {
+    uint8_t uid[4];           /* raw UID bytes (this driver handles single-size UIDs only) */
+    uint8_t sak;              /* SAK byte from the SELECT response */
+    uint64_t serial_number;   /* same packing as rc522_tag_t, for display continuity */
+} rc522_tag_info_t;
+
 /**
  * @brief Create RC522 scanner handle.
  *        To start scanning tags call the rc522_start function.
@@ -107,6 +116,51 @@ esp_err_t rc522_start(rc522_handle_t rc522);
  * @return ESP_OK on success
  */
 esp_err_t rc522_pause(rc522_handle_t rc522);
+
+/**
+ * @brief One-shot tag detection: WUPA -> anticollision -> SELECT.
+ *        Leaves the tag SELECTED (not halted), ready for the mfc_/ntag_
+ *        commands below. Call only while scanning is paused - the scan
+ *        task and manual tag commands must not drive the RC522 at the
+ *        same time.
+ * @param rc522 Handle
+ * @param out_tag Filled with UID/SAK/serial number of the detected tag
+ * @return ESP_OK on success, ESP_ERR_NOT_FOUND when no tag answers
+ */
+esp_err_t rc522_tag_probe(rc522_handle_t rc522, rc522_tag_info_t* out_tag);
+
+/**
+ * @brief MIFARE Classic: authenticate a block with key A or B.
+ *        Tag must be selected (rc522_tag_probe) first.
+ * @return ESP_OK on success, ESP_FAIL on auth error (wrong key / lost tag)
+ */
+esp_err_t rc522_mfc_auth(rc522_handle_t rc522, const rc522_tag_info_t* tag, uint8_t block_addr, const uint8_t key[6], bool use_key_b);
+
+/**
+ * @brief MIFARE Classic: write one 16-byte block (needs prior auth).
+ * @return ESP_OK on success
+ */
+esp_err_t rc522_mfc_write_block(rc522_handle_t rc522, uint8_t block_addr, const uint8_t data[16]);
+
+/**
+ * @brief MIFARE Classic: read one 16-byte block (needs prior auth).
+ * @return ESP_OK on success
+ */
+esp_err_t rc522_mfc_read_block(rc522_handle_t rc522, uint8_t block_addr, uint8_t out_data[16]);
+
+/**
+ * @brief NTAG21x / MIFARE Ultralight: write one 4-byte page (no auth
+ *        needed on factory-fresh tags). Tag must be selected first.
+ * @return ESP_OK on success
+ */
+esp_err_t rc522_ntag_write_page(rc522_handle_t rc522, uint8_t page_addr, const uint8_t data[4]);
+
+/**
+ * @brief NTAG21x / MIFARE Ultralight: read 16 bytes (4 pages) starting
+ *        at start_page.
+ * @return ESP_OK on success
+ */
+esp_err_t rc522_ntag_read(rc522_handle_t rc522, uint8_t start_page, uint8_t out_data[16]);
 
 /**
  * @brief Destroy RC522 and free all resources. Cannot be called from event handler.

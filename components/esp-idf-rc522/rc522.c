@@ -527,6 +527,194 @@ esp_err_t rc522_pause(rc522_handle_t rc522)
     return ESP_OK;
 }
 
+/* ---------- Tag write support (probe / select / mfc / ntag) ----------
+ * The scan path above only ever reads UIDs (and even HALTs the tag
+ * after anticollision, so no SELECT ever happens). Writing needs the
+ * full ISO14443A dance: WUPA -> anticollision -> SELECT (which yields
+ * the SAK that tells MIFARE Classic apart from NTAG/Ultralight), then
+ * per-family commands. All CRCs are appended in software via the
+ * RC522's CRC coprocessor - TxModeReg stays at its reset value with
+ * TxCRCEn off (same convention as the HLTA frame in rc522_get_tag). */
+
+static bool rc522_expect_ack(rc522_handle_t rc522, uint8_t* frame, uint8_t n)
+{
+    uint8_t res_n;
+    uint8_t* res = rc522_card_write(rc522, 0x0C, frame, n, &res_n);
+    bool ack = (res != NULL) && ((res[0] & 0x0F) == 0x0A);
+    free(res);
+    return ack;
+}
+
+esp_err_t rc522_tag_probe(rc522_handle_t rc522, rc522_tag_info_t* out_tag)
+{
+    if(! rc522) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    uint8_t res_n;
+
+    /* WUPA (wakes IDLE + HALT tags - see note in rc522_request) */
+    uint8_t* atqa = rc522_request(rc522, &res_n);
+    if(atqa == NULL) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    free(atqa);
+
+    /* Anticollision -> UID + BCC (also resets BitFramingReg to whole
+       bytes, which the SELECT frame below relies on) */
+    uint8_t* uid = rc522_anticoll(rc522);
+    if(uid == NULL) {
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    /* SELECT the tag; the response's first byte is the SAK */
+    uint8_t frame[7] = { 0x93, 0x70, uid[0], uid[1], uid[2], uid[3], 0x00 };
+    uint8_t* crc = rc522_calculate_crc(rc522, frame, 6);
+    frame[5] = crc[0];
+    frame[6] = crc[1];
+    free(crc);
+
+    uint8_t* sak = rc522_card_write(rc522, 0x0C, frame, 7, &res_n);
+    if(sak == NULL) {
+        free(uid);
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    if(out_tag) {
+        memcpy(out_tag->uid, uid, 4);
+        out_tag->sak = sak[0];
+        out_tag->serial_number = rc522_sn_to_u64(uid);
+    }
+
+    free(uid);
+    free(sak);
+
+    return ESP_OK;
+}
+
+esp_err_t rc522_mfc_auth(rc522_handle_t rc522, const rc522_tag_info_t* tag, uint8_t block_addr, const uint8_t key[6], bool use_key_b)
+{
+    if(! rc522 || ! tag || ! key) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    /* MFAuthent frame carries no CRC - the RC522 runs the crypto
+       handshake itself and the tag sends no response */
+    uint8_t frame[12];
+    frame[0] = use_key_b ? 0x61 : 0x60;
+    frame[1] = block_addr;
+    memcpy(frame + 2, key, 6);
+    memcpy(frame + 8, tag->uid, 4);
+
+    uint8_t res_n;
+    free(rc522_card_write(rc522, 0x0E, frame, 12, &res_n)); /* result is always NULL for 0x0E */
+
+    /* Success is signalled by MFCrypto1On (Status2Reg bit3) */
+    if(rc522_read(rc522, 0x08) & 0x08) {
+        return ESP_OK;
+    }
+
+    ESP_LOGE(TAG, "mfc auth failed (block %u)", block_addr);
+    return ESP_FAIL;
+}
+
+esp_err_t rc522_mfc_write_block(rc522_handle_t rc522, uint8_t block_addr, const uint8_t data[16])
+{
+    if(! rc522 || ! data) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    /* Step 1: WRITE (0xA0) + block address (+CRC) -> 4-bit ACK */
+    uint8_t frame[4] = { 0xA0, block_addr, 0x00, 0x00 };
+    uint8_t* crc = rc522_calculate_crc(rc522, frame, 2);
+    frame[2] = crc[0];
+    frame[3] = crc[1];
+    free(crc);
+    if(! rc522_expect_ack(rc522, frame, 4)) {
+        ESP_LOGE(TAG, "mfc write: no ACK for block address (block %u)", block_addr);
+        return ESP_FAIL;
+    }
+
+    /* Step 2: 16 data bytes (+CRC) -> 4-bit ACK */
+    uint8_t frame2[18];
+    memcpy(frame2, data, 16);
+    crc = rc522_calculate_crc(rc522, frame2, 16);
+    frame2[16] = crc[0];
+    frame2[17] = crc[1];
+    free(crc);
+    if(! rc522_expect_ack(rc522, frame2, 18)) {
+        ESP_LOGE(TAG, "mfc write: no ACK for data (block %u)", block_addr);
+        return ESP_FAIL;
+    }
+
+    return ESP_OK;
+}
+
+esp_err_t rc522_mfc_read_block(rc522_handle_t rc522, uint8_t block_addr, uint8_t out_data[16])
+{
+    if(! rc522 || ! out_data) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    uint8_t frame[4] = { 0x30, block_addr, 0x00, 0x00 };
+    uint8_t* crc = rc522_calculate_crc(rc522, frame, 2);
+    frame[2] = crc[0];
+    frame[3] = crc[1];
+    free(crc);
+
+    uint8_t res_n;
+    uint8_t* res = rc522_card_write(rc522, 0x0C, frame, 4, &res_n);
+    if(res == NULL || res_n < 16) {
+        ESP_LOGE(TAG, "mfc read failed (block %u)", block_addr);
+        free(res);
+        return ESP_FAIL;
+    }
+
+    memcpy(out_data, res, 16); /* trailing 2 response bytes are CRC_A, unverified (driver style) */
+    free(res);
+
+    return ESP_OK;
+}
+
+esp_err_t rc522_ntag_write_page(rc522_handle_t rc522, uint8_t page_addr, const uint8_t data[4])
+{
+    if(! rc522 || ! data) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    /* Same two-step flow as mfc_write_block, NTAG flavour: WRITE (0xA2)
+       + page address, then only 4 data bytes per page */
+    uint8_t frame[4] = { 0xA2, page_addr, 0x00, 0x00 };
+    uint8_t* crc = rc522_calculate_crc(rc522, frame, 2);
+    frame[2] = crc[0];
+    frame[3] = crc[1];
+    free(crc);
+    if(! rc522_expect_ack(rc522, frame, 4)) {
+        ESP_LOGE(TAG, "ntag write: no ACK for page address (page %u)", page_addr);
+        return ESP_FAIL;
+    }
+
+    uint8_t frame2[6];
+    memcpy(frame2, data, 4);
+    crc = rc522_calculate_crc(rc522, frame2, 4);
+    frame2[4] = crc[0];
+    frame2[5] = crc[1];
+    free(crc);
+    if(! rc522_expect_ack(rc522, frame2, 6)) {
+        ESP_LOGE(TAG, "ntag write: no ACK for data (page %u)", page_addr);
+        return ESP_FAIL;
+    }
+
+    return ESP_OK;
+}
+
+esp_err_t rc522_ntag_read(rc522_handle_t rc522, uint8_t start_page, uint8_t out_data[16])
+{
+    /* NTAG/Ultralight READ (0x30) has the exact same frame layout and
+       16-byte response (4 consecutive pages) as MIFARE Classic READ */
+    return rc522_mfc_read_block(rc522, start_page, out_data);
+}
+
 static void rc522_destroy_transport(rc522_handle_t rc522)
 {
     switch(rc522->config->transport) {

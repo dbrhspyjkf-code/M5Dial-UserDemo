@@ -97,4 +97,24 @@ namespace RFID_SERVICE
     {
         return s_last_scanned_sn;
     }
+
+    rc522_handle_t reader()
+    {
+        return s_rc522_handle;
+    }
+
+    void pause_scan()
+    {
+        rc522_pause(s_rc522_handle);
+        /* Let the scan task slide out of its current poll cycle - it
+           only checks `scanning` between 125ms intervals, and a raw tag
+           command racing a WUPA from the task scrambles the RC522's
+           front-end state. */
+        vTaskDelay(pdMS_TO_TICKS(200));
+    }
+
+    void resume_scan()
+    {
+        rc522_start(s_rc522_handle);
+    }
 }
