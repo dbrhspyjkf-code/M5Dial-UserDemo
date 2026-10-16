@@ -131,8 +131,32 @@ namespace RFID_SERVICE
             b[3] = uid->value[2];
         }
         const uint8_t bcc = b[0] ^ b[1] ^ b[2] ^ b[3];
-        return ((uint64_t)b[0] << 32) | ((uint64_t)b[1] << 24) | ((uint64_t)b[2] << 16)
-             | ((uint64_t)b[3] << 8) | (uint64_t)bcc;
+        /* EXACT legacy packing (rc522_sn_to_u64): sn[4]<<32 | sn[3]<<24
+           | sn[2]<<16 | sn[1]<<8 | sn[0] - BCC in the TOP byte, first UID
+           byte in the LOWEST. An earlier version mirrored this order,
+           which silently broke the configured phone-card SN match
+           (tap-to-turn-off stopped firing). */
+        return ((uint64_t)bcc << 32) | ((uint64_t)b[3] << 24) | ((uint64_t)b[2] << 16)
+             | ((uint64_t)b[1] << 8) | (uint64_t)b[0];
+    }
+
+    /* Compact display names - the library's full names (e.g.
+       "MIFARE Ultralight or NXP NTAG", "PICC compliant with ...")
+       overflow the 240px round screen on the 16px font. */
+    static const char* _short_type_name(rc522_picc_type_t type)
+    {
+        switch (type)
+        {
+            case RC522_PICC_TYPE_ISO_14443_4:     return "ISO14443-4";
+            case RC522_PICC_TYPE_ISO_18092:       return "ISO18092";
+            case RC522_PICC_TYPE_MIFARE_UL:       return "NTAG/Ultralight";
+            case RC522_PICC_TYPE_MIFARE_UL_EV1_1: return "UL EV1 80B";
+            case RC522_PICC_TYPE_MIFARE_UL_EV1_2: return "UL EV1 164B";
+            case RC522_PICC_TYPE_MIFARE_UL_C:     return "Ultralight C";
+            case RC522_PICC_TYPE_MIFARE_UL_NANO:  return "UL NANO";
+            case RC522_PICC_TYPE_MIFARE_UL_AES:   return "UL AES";
+            default:                              return rc522_picc_type_name(type);
+        }
     }
 
     static void _sn_to_str(const rc522_picc_t* picc, char* out, size_t out_size)
@@ -220,8 +244,8 @@ namespace RFID_SERVICE
         else
         {
             snprintf(s_last_content, sizeof(s_last_content),
-                     "%02X %02X %02X %02X %02X %02X %02X %02X..",
-                     data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7]);
+                     "%02X %02X %02X %02X %02X %02X..",
+                     data[0], data[1], data[2], data[3], data[4], data[5]);
         }
 
         ESP_LOGI(TAG, "content: %s", s_last_content);
@@ -312,7 +336,7 @@ namespace RFID_SERVICE
                     && memcmp(readback, s_write_payload, WRITE_PAYLOAD_SIZE) == 0)
                 {
                     snprintf(s_write_line1, sizeof(s_write_line1), "%s pages %u-%u",
-                             rc522_picc_type_name(picc->type), start_page, start_page + 3);
+                             _short_type_name(picc->type), start_page, start_page + 3);
                     snprintf(s_write_line2, sizeof(s_write_line2), "%s", sn_buf);
                 }
                 else
@@ -327,7 +351,7 @@ namespace RFID_SERVICE
         else
         {
             snprintf(s_write_line1, sizeof(s_write_line1), "Unsupported: %s",
-                     rc522_picc_type_name(picc->type));
+                     _short_type_name(picc->type));
             snprintf(s_write_line2, sizeof(s_write_line2), "%s", sn_buf);
         }
 
@@ -369,7 +393,7 @@ namespace RFID_SERVICE
 
         s_last_scanned_sn = _legacy_sn(&picc->uid);
         _refine_type(s_rc522, picc);
-        snprintf(s_last_type_name, sizeof(s_last_type_name), "%s", rc522_picc_type_name(picc->type));
+        snprintf(s_last_type_name, sizeof(s_last_type_name), "%s", _short_type_name(picc->type));
         ESP_LOGI(TAG, "tag active: SN=%llu type=%d (%s)",
                  (unsigned long long)s_last_scanned_sn, (int)picc->type, s_last_type_name);
         _read_card_content(s_rc522, picc);
