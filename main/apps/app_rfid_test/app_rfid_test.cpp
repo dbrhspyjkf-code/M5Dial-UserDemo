@@ -43,34 +43,38 @@ void RFID_Test::onCreate()
 }
 
 
-/* Same gesture as the screensaver: record touch start, block until
-   release, then a horizontal move of >=50px that clearly dominates the
-   vertical one counts as a swipe. */
-bool RFID_Test::_swipe_detected()
+/* Non-blocking swipe detection, one sample per call. A card lying on
+   the screen keeps tp "touched" for seconds - the previous blocking
+   wait-for-release version deadlocked the whole write page there. */
+bool RFID_Test::_swipe_tick()
 {
     if (!_data.hal->tp.isTouched())
-        return false;
-
-    _data.hal->tp.update();
-    const auto p0 = _data.hal->tp.getTouchPointBuffer();
-    const int start_x = p0.x;
-    const int start_y = p0.y;
-    int last_x = start_x, last_y = start_y;
-    while (_data.hal->tp.isTouched())
     {
-        _data.hal->tp.update();
-        const auto p = _data.hal->tp.getTouchPointBuffer();
-        last_x = p.x;
-        last_y = p.y;
-        delay(5);
+        if (!_data.touch_tracking)
+            return false;
+
+        /* Touch session just ended - judge the gesture now */
+        _data.touch_tracking = false;
+        const int dx = _data.touch_last_x - _data.touch_start_x;
+        const int dy = _data.touch_last_y - _data.touch_start_y;
+        return (dx <= -50 || dx >= 50) && (std::abs(dx) > std::abs(dy) * 3 / 2);
     }
 
-    const int dx = last_x - start_x;
-    const int dy = last_y - start_y;
-    if ((dx <= -50 || dx >= 50) && (std::abs(dx) > std::abs(dy) * 3 / 2))
-        return true;
+    _data.hal->tp.update();
+    const auto p = _data.hal->tp.getTouchPointBuffer();
 
-    /* A plain tap (no dominant horizontal move) is not a swipe */
+    if (!_data.touch_tracking)
+    {
+        _data.touch_tracking = true;
+        _data.touch_start_x = _data.touch_last_x = p.x;
+        _data.touch_start_y = _data.touch_last_y = p.y;
+    }
+    else
+    {
+        _data.touch_last_x = p.x;
+        _data.touch_last_y = p.y;
+    }
+
     return false;
 }
 
@@ -106,6 +110,8 @@ void RFID_Test::_do_write(const void* tag_info)
 {
     const rc522_tag_info_t* tag = (const rc522_tag_info_t*)tag_info;
     rc522_handle_t rc522 = RFID_SERVICE::reader();
+
+    _log("tag probed: SAK=0x%02x UID len=%u", tag->sak, tag->uid_len);
 
     _gui.renderWriteProgress();
 
@@ -238,8 +244,8 @@ void RFID_Test::onRunning()
         return;
     }
 
-    /* Horizontal swipe flips READ <-> WRITE */
-    if (_swipe_detected())
+    /* Horizontal swipe flips READ <-> WRITE (non-blocking sample) */
+    if (_swipe_tick())
     {
         _data.page = 1 - _data.page;
         if (_data.page == 1)

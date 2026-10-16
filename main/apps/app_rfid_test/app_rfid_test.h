@@ -50,6 +50,16 @@ namespace MOONCAKE
                 bool scan_paused = false;
                 uint32_t last_probe_ms = 0;
 
+                /* Non-blocking swipe tracker: a card lying on the screen
+                   holds the touch controller "touched" indefinitely - a
+                   blocking wait-for-release would freeze the probe loop,
+                   so the swipe is assembled sample-by-sample instead. */
+                bool touch_tracking = false;
+                int touch_start_x = 0;
+                int touch_start_y = 0;
+                int touch_last_x = 0;
+                int touch_last_y = 0;
+
                 /* SN of the last written card. While it stays in the
                    field the IDLE probe skips rewriting (the result page
                    returns to IDLE after 3s and would otherwise rewrite
@@ -64,9 +74,10 @@ namespace MOONCAKE
             private:
                 const char* _tag = "rfid";
 
-                /* Swipe-based page switch, same gesture as the
-                   screensaver (>=50px, |dx| > |dy| * 3/2) */
-                bool _swipe_detected();
+                /* Non-blocking swipe tracker, same threshold as the
+                   screensaver (>=50px, |dx| > |dy| * 3/2); feeds on one
+                   touch sample per onRunning frame */
+                bool _swipe_tick();
 
                 void _enter_write_page();
                 void _leave_write_page();

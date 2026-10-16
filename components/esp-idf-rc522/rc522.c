@@ -545,49 +545,116 @@ static bool rc522_expect_ack(rc522_handle_t rc522, uint8_t* frame, uint8_t n)
     return ack;
 }
 
+/* Anticollision at one cascade level (0x93 = CL1, 0x95 = CL2,
+   0x97 = CL3). Returns 5 bytes: 4 payload bytes + BCC, or NULL. */
+static uint8_t* rc522_anticoll_at(rc522_handle_t rc522, uint8_t level)
+{
+    uint8_t res_n;
+    rc522_write(rc522, 0x0D, 0x00); /* whole-byte frames */
+    uint8_t* result = rc522_card_write(rc522, 0x0C, (uint8_t[]) { level, 0x20 }, 2, &res_n);
+
+    if(result && res_n != 5) {
+        free(result);
+        return NULL;
+    }
+
+    return result;
+}
+
+/* SELECT at one cascade level. Returns the malloc'd response (first
+   byte = SAK of this level), or NULL on failure. */
+static uint8_t* rc522_select_at(rc522_handle_t rc522, uint8_t level, const uint8_t uid4[4])
+{
+    uint8_t frame[7] = { level, 0x70, uid4[0], uid4[1], uid4[2], uid4[3], 0x00 };
+    uint8_t* crc = rc522_calculate_crc(rc522, frame, 6);
+    frame[5] = crc[0];
+    frame[6] = crc[1];
+    free(crc);
+
+    uint8_t res_n;
+    return rc522_card_write(rc522, 0x0C, frame, 7, &res_n);
+}
+
 esp_err_t rc522_tag_probe(rc522_handle_t rc522, rc522_tag_info_t* out_tag)
 {
     if(! rc522) {
         return ESP_ERR_INVALID_ARG;
     }
 
-    uint8_t res_n;
-
     /* WUPA (wakes IDLE + HALT tags - see note in rc522_request) */
+    uint8_t res_n;
     uint8_t* atqa = rc522_request(rc522, &res_n);
     if(atqa == NULL) {
         return ESP_ERR_NOT_FOUND;
     }
     free(atqa);
 
-    /* Anticollision -> UID + BCC (also resets BitFramingReg to whole
-       bytes, which the SELECT frame below relies on) */
-    uint8_t* uid = rc522_anticoll(rc522);
-    if(uid == NULL) {
-        return ESP_ERR_NOT_FOUND;
+    /* Cascade levels: CL1 (0x93) anticollision first. Its 4 payload
+       bytes are either the whole UID (4-byte tags) or CT(0x88)+UID[0..2]
+       (7/10-byte tags) - the SAK cascade bit (0x04) tells which. Keep
+       walking CL2 (0x95) / CL3 (0x97) while the bit is set; each extra
+       level appends 3 (first levels) / 4 (last level) UID bytes.
+
+       NTAG21x tags (the common writeable NFC stickers) have 7-byte
+       UIDs, so without the CL2 round their SAK stays the intermediate
+       0x04 and the family dispatch in the caller never matches. */
+    uint8_t uid[10];
+    uint8_t uid_len = 0;
+    uint8_t sak = 0;
+
+    uint8_t level = 0x93;
+    for(int cascade = 0; cascade < 3; cascade++)
+    {
+        uint8_t* uid5 = rc522_anticoll_at(rc522, level);
+        if(uid5 == NULL) {
+            return ESP_ERR_NOT_FOUND;
+        }
+
+        /* Legacy SN packing uses the CL1 5-byte block (4 bytes + BCC)
+           so probe SNs match the scan-event SNs shown on the READ page */
+        if(cascade == 0 && out_tag) {
+            out_tag->serial_number = rc522_sn_to_u64(uid5);
+        }
+
+        uint8_t* sel = rc522_select_at(rc522, level, uid5);
+        if(sel == NULL) {
+            free(uid5);
+            return ESP_ERR_NOT_FOUND;
+        }
+
+        sak = sel[0];
+        free(sel);
+
+        /* UID assembly: a level that cascades further starts with the
+           CT marker (0x88) - its 4th payload byte is not UID data; only
+           the final level contributes all 4 bytes. */
+        if(sak & 0x04) {
+            memcpy(uid + uid_len, uid5 + 1, 3);
+            uid_len += 3;
+        }
+        else {
+            memcpy(uid + uid_len, uid5, 4);
+            uid_len += 4;
+        }
+        free(uid5);
+
+        if(! (sak & 0x04)) {
+            break; /* full UID selected, sak is the real one */
+        }
+
+        level += 0x02; /* 0x93 -> 0x95 -> 0x97 */
     }
 
-    /* SELECT the tag; the response's first byte is the SAK */
-    uint8_t frame[7] = { 0x93, 0x70, uid[0], uid[1], uid[2], uid[3], 0x00 };
-    uint8_t* crc = rc522_calculate_crc(rc522, frame, 6);
-    frame[5] = crc[0];
-    frame[6] = crc[1];
-    free(crc);
-
-    uint8_t* sak = rc522_card_write(rc522, 0x0C, frame, 7, &res_n);
-    if(sak == NULL) {
-        free(uid);
-        return ESP_ERR_NOT_FOUND;
+    if(sak & 0x04) {
+        ESP_LOGE(TAG, "probe: cascade bit still set after CL3");
+        return ESP_FAIL;
     }
 
     if(out_tag) {
-        memcpy(out_tag->uid, uid, 4);
-        out_tag->sak = sak[0];
-        out_tag->serial_number = rc522_sn_to_u64(uid);
+        memcpy(out_tag->uid, uid, uid_len);
+        out_tag->uid_len = uid_len;
+        out_tag->sak = sak;
     }
-
-    free(uid);
-    free(sak);
 
     return ESP_OK;
 }
@@ -599,15 +666,17 @@ esp_err_t rc522_mfc_auth(rc522_handle_t rc522, const rc522_tag_info_t* tag, uint
     }
 
     /* MFAuthent frame carries no CRC - the RC522 runs the crypto
-       handshake itself and the tag sends no response */
-    uint8_t frame[12];
+       handshake itself and the tag sends no response. The UID part is
+       the full selected UID (4/7/10 bytes). */
+    uint8_t frame[2 + 6 + 10];
     frame[0] = use_key_b ? 0x61 : 0x60;
     frame[1] = block_addr;
     memcpy(frame + 2, key, 6);
-    memcpy(frame + 8, tag->uid, 4);
+    memcpy(frame + 8, tag->uid, tag->uid_len);
+    const uint8_t frame_len = 8 + tag->uid_len;
 
     uint8_t res_n;
-    free(rc522_card_write(rc522, 0x0E, frame, 12, &res_n)); /* result is always NULL for 0x0E */
+    free(rc522_card_write(rc522, 0x0E, frame, frame_len, &res_n)); /* result is always NULL for 0x0E */
 
     /* Success is signalled by MFCrypto1On (Status2Reg bit3) */
     if(rc522_read(rc522, 0x08) & 0x08) {

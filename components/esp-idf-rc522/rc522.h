@@ -77,9 +77,10 @@ typedef struct {
    family apart: 0x08 = MIFARE Classic 1K, 0x18 = MIFARE Classic 4K,
    0x00 = NTAG21x / MIFARE Ultralight family. */
 typedef struct {
-    uint8_t uid[4];           /* raw UID bytes (this driver handles single-size UIDs only) */
-    uint8_t sak;              /* SAK byte from the SELECT response */
-    uint64_t serial_number;   /* same packing as rc522_tag_t, for display continuity */
+    uint8_t uid[10];         /* full UID, 4/7/10 bytes depending on the tag */
+    uint8_t uid_len;         /* 4 (single), 7 (double, e.g. NTAG213), or 10 (triple) */
+    uint8_t sak;             /* final SAK byte from the last SELECT response */
+    uint64_t serial_number;  /* legacy CL1 5-byte packing, matches the scan-event SN */
 } rc522_tag_info_t;
 
 /**
