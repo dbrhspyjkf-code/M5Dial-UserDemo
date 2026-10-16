@@ -38,6 +38,23 @@ namespace RFID_SERVICE
     uint64_t last_scanned_sn();
 
     /**
+     * @brief Card type name of the most recent scan (e.g. "NTAG215",
+     * "MIFARE 1KB", "PICC compliant with ISO/IEC 14443-4"), or ""
+     * when nothing was scanned. NTAG family types are refined via
+     * GET_VERSION during the scan event.
+     */
+    const char* last_scanned_type_name();
+
+    /**
+     * @brief Formatted preview of the most recent card's user data
+     * (same location WRITE uses: MIFARE block 4 / NTAG pages 4-7).
+     * Printable ASCII is shown as text, zeros as "Empty", anything
+     * else as hex; "" when nothing was scanned or the type does not
+     * expose readable data (phone HCE etc.).
+     */
+    const char* last_scanned_content();
+
+    /**
      * @brief Arm a card write: the next tag that enters the field gets
      * the payload written (MIFARE Classic -> block 4 with transport
      * key A; NTAG/Ultralight -> user pages), then read-back verified.

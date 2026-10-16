@@ -65,6 +65,8 @@ namespace RFID_SERVICE
     static rc522_handle_t s_rc522 = nullptr;
 
     static uint64_t s_last_scanned_sn = 0;
+    static char s_last_type_name[32] = { 0 };
+    static char s_last_content[40] = { 0 };
 
     /* Write request / result, written by the scan-event task, read by
        the app task. Simple flag discipline is enough: request_write is
@@ -138,6 +140,93 @@ namespace RFID_SERVICE
         snprintf(out, out_size, "SN: %llu", (unsigned long long)_legacy_sn(&picc->uid));
     }
 
+    /* Refine the generic Ultralight/NTAG type via GET_VERSION so both
+       the write gate-check and content reads work. Non-family types
+       are left untouched. */
+    static void _refine_type(rc522_handle_t rc522, rc522_picc_t* picc)
+    {
+        if (picc->type != RC522_PICC_TYPE_MIFARE_UL)
+            return;
+
+        rc522_picc_type_t refined = picc->type;
+        if (rc522_nxp_get_type(rc522, picc, &refined) == ESP_OK)
+        {
+            picc->type = refined;
+            ESP_LOGI(TAG, "refined type: %s", rc522_picc_type_name(picc->type));
+        }
+        else
+        {
+            ESP_LOGW(TAG, "GET_VERSION failed, keeping generic type");
+        }
+    }
+
+    /* Read the card's user data at the same location WRITE uses and
+       format it for display: printable ASCII -> text, all zeros ->
+       Empty, otherwise -> hex of the first 8 bytes. */
+    static void _read_card_content(rc522_handle_t rc522, rc522_picc_t* picc)
+    {
+        s_last_content[0] = '\0';
+
+        uint8_t data[16];
+        bool got = false;
+
+        if (rc522_mifare_type_is_classic_compatible(picc->type))
+        {
+            const uint8_t block = 4;
+            rc522_mifare_key_t key;
+            memset(key.value, 0xFF, sizeof(key.value)); /* factory transport key A */
+
+            if (rc522_mifare_auth(rc522, picc, block, &key) == ESP_OK)
+            {
+                got = (rc522_mifare_read(rc522, picc, block, data) == ESP_OK);
+                rc522_mifare_deauth(rc522, picc);
+            }
+        }
+        else if (picc->type >= RC522_PICC_TYPE_MIFARE_UL_ && picc->type <= RC522_PICC_TYPE_NTAG216)
+        {
+            const uint8_t start_page = rc522_nxp_get_user_mem_start(picc->type);
+            if (start_page >= 4)
+            {
+                got = (rc522_nxp_read(rc522, picc, start_page, data) == ESP_OK);
+            }
+        }
+
+        if (!got)
+            return; /* phone HCE, DESFire, locked cards: no preview */
+
+        bool all_zero = true;
+        bool printable = true;
+        for (int i = 0; i < 16; i++)
+        {
+            if (data[i] != 0x00)
+                all_zero = false;
+            if (data[i] != 0x00 && (data[i] < 0x20 || data[i] > 0x7E))
+                printable = false;
+        }
+
+        if (all_zero)
+        {
+            snprintf(s_last_content, sizeof(s_last_content), "Empty");
+        }
+        else if (printable)
+        {
+            char text[17];
+            int n = 0;
+            for (int i = 0; i < 16 && data[i] != 0x00; i++)
+                text[n++] = (char)data[i];
+            text[n] = '\0';
+            snprintf(s_last_content, sizeof(s_last_content), "%s", text);
+        }
+        else
+        {
+            snprintf(s_last_content, sizeof(s_last_content),
+                     "%02X %02X %02X %02X %02X %02X %02X %02X..",
+                     data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7]);
+        }
+
+        ESP_LOGI(TAG, "content: %s", s_last_content);
+    }
+
     /* ------------------------------------------------------------------ */
     /* Card write (runs in the scan event task, PICC already selected)    */
     /* ------------------------------------------------------------------ */
@@ -151,23 +240,6 @@ namespace RFID_SERVICE
                  (int)picc->type, rc522_picc_type_name(picc->type), sn_buf);
 
         bool ok = false;
-
-        if (picc->type == RC522_PICC_TYPE_MIFARE_UL)
-        {
-            /* Refine the generic Ultralight/NTAG type via GET_VERSION
-               (e.g. to NTAG215) - required before rc522_nxp_* calls,
-               the write gate-checks the refined type */
-            rc522_picc_type_t refined = picc->type;
-            if (rc522_nxp_get_type(rc522, picc, &refined) == ESP_OK)
-            {
-                picc->type = refined;
-                ESP_LOGI(TAG, "refined type: %s", rc522_picc_type_name(picc->type));
-            }
-            else
-            {
-                ESP_LOGW(TAG, "GET_VERSION failed, keeping generic type");
-            }
-        }
 
         if (rc522_mifare_type_is_classic_compatible(picc->type))
         {
@@ -296,7 +368,11 @@ namespace RFID_SERVICE
             return;
 
         s_last_scanned_sn = _legacy_sn(&picc->uid);
-        ESP_LOGI(TAG, "tag active: SN=%llu type=%d", (unsigned long long)s_last_scanned_sn, (int)picc->type);
+        _refine_type(s_rc522, picc);
+        snprintf(s_last_type_name, sizeof(s_last_type_name), "%s", rc522_picc_type_name(picc->type));
+        ESP_LOGI(TAG, "tag active: SN=%llu type=%d (%s)",
+                 (unsigned long long)s_last_scanned_sn, (int)picc->type, s_last_type_name);
+        _read_card_content(s_rc522, picc);
 
         if (s_hal != nullptr)
         {
@@ -352,6 +428,16 @@ namespace RFID_SERVICE
     uint64_t last_scanned_sn()
     {
         return s_last_scanned_sn;
+    }
+
+    const char* last_scanned_type_name()
+    {
+        return s_last_type_name;
+    }
+
+    const char* last_scanned_content()
+    {
+        return s_last_content;
     }
 
     void request_write(const uint8_t payload[WRITE_PAYLOAD_SIZE])

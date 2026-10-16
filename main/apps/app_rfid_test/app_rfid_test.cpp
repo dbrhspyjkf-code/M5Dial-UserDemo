@@ -36,7 +36,9 @@ void RFID_Test::onCreate()
 
     _data.displayed_sn = RFID_SERVICE::last_scanned_sn();
     if (_data.displayed_sn != 0)
-        _gui.renderReadPage(_data.displayed_sn);
+        _gui.renderReadPage(_data.displayed_sn,
+                            RFID_SERVICE::last_scanned_type_name(),
+                            RFID_SERVICE::last_scanned_content());
     else
         _gui.renderReadPage();
 }
@@ -120,7 +122,9 @@ void RFID_Test::onRunning()
         {
             _leave_write_page();
             if (_data.displayed_sn != 0)
-                _gui.renderReadPage(_data.displayed_sn);
+                _gui.renderReadPage(_data.displayed_sn,
+                                    RFID_SERVICE::last_scanned_type_name(),
+                                    RFID_SERVICE::last_scanned_content());
             else
                 _gui.renderReadPage();
         }
@@ -134,7 +138,9 @@ void RFID_Test::onRunning()
         if (current != 0 && current != _data.displayed_sn)
         {
             _data.displayed_sn = current;
-            _gui.renderReadPage(_data.displayed_sn);
+            _gui.renderReadPage(_data.displayed_sn,
+                                RFID_SERVICE::last_scanned_type_name(),
+                                RFID_SERVICE::last_scanned_content());
         }
         delay(20);
     }

@@ -24,9 +24,9 @@ class GUI_RFID_Test : public GUI_Base
 
         void init() override;
 
-        /* Read page: idle hint / scanned SN */
+        /* Read page: idle hint / scanned SN + type + card content */
         void renderReadPage();
-        void renderReadPage(const uint64_t& sn);
+        void renderReadPage(const uint64_t& sn, const char* type_name, const char* content);
 
         /* Write page: idle (shows the text about to be written), in-progress, result */
         void renderWriteIdle(const char* text);

@@ -74,7 +74,7 @@ void GUI_RFID_Test::renderReadPage()
 }
 
 
-void GUI_RFID_Test::renderReadPage(const uint64_t& sn)
+void GUI_RFID_Test::renderReadPage(const uint64_t& sn, const char* type_name, const char* content)
 {
     _draw_page_body();
     _draw_tabs(PAGE_READ);
@@ -86,12 +86,21 @@ void GUI_RFID_Test::renderReadPage(const uint64_t& sn)
     bubble.height = 140;
     _canvas->fillSmoothRoundRect(bubble.x - bubble.width / 2, bubble.y - bubble.height / 2, bubble.width, bubble.height, 36, TFT_WHITE);
 
-    char string_buffer[24];
-    snprintf(string_buffer, 24, "SN: %" PRIu64 "", sn);
+    char string_buffer[40];
+    snprintf(string_buffer, 40, "SN: %" PRIu64 "", sn);
 
     _canvas->setTextColor(_theme_color);
-    _canvas->drawCenterString("TAG SCANNED", bubble.x, bubble.y - 40);
-    _canvas->drawCenterString(string_buffer, bubble.x, bubble.y + 4);
+    _canvas->drawCenterString("TAG SCANNED", bubble.x, bubble.y - 52);
+    _canvas->drawCenterString(string_buffer, bubble.x, bubble.y - 22);
+    if (strlen(type_name) > 0)
+        _canvas->drawCenterString(type_name, bubble.x, bubble.y + 8);
+
+    /* Content preview: text / Empty / hex, or a dash when the type has
+       no readable user data (phone HCE etc.) */
+    char content_line[44];
+    snprintf(content_line, sizeof(content_line), "%s",
+             (strlen(content) > 0) ? content : "- no data -");
+    _canvas->drawCenterString(content_line, bubble.x, bubble.y + 38);
 
     _canvas->drawCircle(120, 120, 120, TFT_DARKGRAY);
     _canvas->pushSprite(0, 0);
