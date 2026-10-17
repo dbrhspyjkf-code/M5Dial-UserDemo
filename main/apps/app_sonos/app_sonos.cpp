@@ -209,9 +209,10 @@ bool AppSonos::_refresh_album_art()
         return true;
     }
 
-    ALBUM_ART::Stream stream;
-    if (stream.begin(SONOS_HA_BASE_URL, SONOS_HA_TOKEN, _data.entity_picture) &&
-        _data.hal->canvas->drawJpg(&stream, 0, 0, 240, 240, 0, 0, -1.0f, -1.0f))
+    // External covers (e.g. Music Assistant -> y.qq.com) are HTTPS; the
+    // fetch + decode must run on core 1 - see ALBUM_ART::draw_via_app_cpu.
+    if (ALBUM_ART::draw_via_app_cpu(_data.hal->canvas, SONOS_HA_BASE_URL,
+                                    SONOS_HA_TOKEN, _data.entity_picture))
     {
         _data.hal->canvas->fillRectAlpha(0, 0, 240, 240, ALBUM_ART_DARKEN_ALPHA, TFT_BLACK);
         _data.has_album_art = true;

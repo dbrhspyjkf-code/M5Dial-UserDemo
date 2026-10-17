@@ -200,9 +200,10 @@ bool AppHomePod::_refresh_album_art()
         return true;
     }
 
-    ALBUM_ART::Stream stream;
-    if (stream.begin(HOMEPOD_HA_BASE_URL, HOMEPOD_HA_TOKEN, _data.entity_picture) &&
-        _data.hal->canvas->drawJpg(&stream, 0, 0, 240, 240, 0, 0, -1.0f, -1.0f))
+    // External covers can be HTTPS; the fetch + decode must run on
+    // core 1 - see ALBUM_ART::draw_via_app_cpu.
+    if (ALBUM_ART::draw_via_app_cpu(_data.hal->canvas, HOMEPOD_HA_BASE_URL,
+                                    HOMEPOD_HA_TOKEN, _data.entity_picture))
     {
         // A single transparent layer keeps the full cover visible while
         // making text readable. It is not repeated during progress ticks.

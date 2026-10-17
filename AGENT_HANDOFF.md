@@ -121,6 +121,44 @@ python3 test/test_reachy_dial_contract.py
 - Postmortem of the failed in-tree approach: the old fork could not get ANY CRC-carrying standard frame (SELECT) answered on this v1.0-silicon chip despite byte-perfect frames (CRC cross-checked with crcmod, HLTA-trace byte order), verified FIFO loads, default mode registers, per-stage probe logs and register dumps - WUPA/anticoll (no-CRC short frames) always worked. Rather than chase the silicon quirk further, the stack was replaced.
 - Hardware limit remains: small NTAG stickers (the NTAG213 sticker tried first) do not couple with the M5Dial coil at any position - reader and sticker both individually healthy. Use full-size cards/keyfobs. "Empty" stickers still answer WUPA and show SN on READ.
 
+## SONOS/HomePod Album-Art Reboot Fix (2026-10-17)
+
+- Entering SONOS rebooted the device with `bignum: Failed to allocate RSA
+  interrupt 261` -> `abort() on core 0`. Same core-0 interrupt-exhaustion
+  pitfall as DeepSeek (2026-09-23): MA's current track (QQ Music) serves
+  `entity_picture` as an external `https://y.qq.com/...` URL, and the art
+  fetch ran TLS on the core-0 main task.
+- ALL album-art fetch+decode now runs in a task pinned to APP_CPU via
+  `ALBUM_ART::draw_via_app_cpu()` (`album_art_stream.h`). Both AppSonos and
+  AppHomePod use it. Any future HTTPS caller must do the same.
+- The runtime heap fragments down to ~8 KB largest free block (total free
+  ~65 KB) inside the Sonos poll loop. Two consequences, both measured:
+  - mbedtls's dynamic RX buffer (~13.5 KB per `esp_mbedtls_add_rx_buffer`)
+    cannot allocate during an HTTPS art stream -> https covers are fully
+    downloaded into a lazily-reserved 16 KB staging buffer, the client is
+    CLOSED, and only then is the JPEG decoded from memory.
+  - http covers (LAN HA art; QQ covers rewritten device-side from
+    `https://...R500x500...` (130 KB) to `http://...R150x150...` (~9-14 KB),
+    verified on the CDN) stream-decode directly - only the ~4 KB decoder
+    workspace is transient.
+- `CONFIG_HEAP_ABORT_WHEN_ALLOCATION_FAILS` disabled (factory-demo leftover
+  from the init commit, never a project decision): allocation failures now
+  return NULL and the art path degrades to "no cover" instead of rebooting.
+- `Stream::begin` no longer sends the HA bearer token to absolute external
+  URLs (it was leaking the token to y.qq.com).
+- The uncommitted 2026-10-14 HomePod `/api/image-proxy` rewrite was reverted
+  at the user's request: the endpoint never existed on the Orange Pi HA
+  (404), so it only silently suppressed covers.
+- Verified on device: SONOS entry renders the QQ cover in ~0.5 s, no reboot,
+  `sonos_art: album art rendered` in the log; contract tests updated to pin
+  the core-1 art requirement (`xTaskCreatePinnedToCore` + `ART_APP_CPU = 1`
+  in album_art_stream.h).
+- Ops notes: a plain pyserial open can glitch the S3 USB-Serial-JTAG DTR/RTS
+  lines and drop the chip into ROM download mode - always set `dtr=False,
+  rts=False` before `open()`. Never leave a serial reader running across an
+  `idf.py flash` (it blocks esptool and can silently brick the app partition
+  mid-write, fixed by a full reflash).
+
 ## Security
 
 - Do not write Home Assistant tokens, WiFi passwords, or other secrets into this file, tests, logs, commits, or Codex memory.

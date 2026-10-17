@@ -173,8 +173,14 @@ class ReachyDialContractTests(unittest.TestCase):
 
         self.assertTrue(stream_h.exists())
         self.assertIn('album_art_stream/album_art_stream.h', app)
-        self.assertIn("ALBUM_ART::Stream", app)
-        self.assertIn("drawJpg", app)
+        # The cover fetch + JPEG decode must run on core 1: core 0 has no
+        # free interrupt slots (ir_bridge RMT), and its first TLS RSA op
+        # aborted+rebooted the device on Sonos entry (2026-10-17).
+        self.assertIn("ALBUM_ART::draw_via_app_cpu", app)
+        stream = stream_h.read_text()
+        self.assertIn("drawJpg", stream)
+        self.assertIn("xTaskCreatePinnedToCore", stream)
+        self.assertIn("ART_APP_CPU = 1", stream)
         self.assertIn("entity_picture", app_h)
         self.assertIn("media_duration", app_h)
         self.assertIn("media_position_updated_at", app_h)
@@ -305,14 +311,15 @@ class ReachyDialContractTests(unittest.TestCase):
         self.assertIn("setTextSize(1.0f)", gui)
         self.assertNotIn("TURN DIAL TO ADJUST", gui)
         self.assertIn('album_art_stream/album_art_stream.h', app)
-        self.assertIn("ALBUM_ART::Stream", app)
+        # Same core-1 requirement as Sonos: a core-0 TLS fetch aborts.
+        self.assertIn("ALBUM_ART::draw_via_app_cpu", app)
         self.assertIn("esp_crt_bundle_attach", (ROOT / "main/apps/utilities/album_art_stream/album_art_stream.h").read_text())
         self.assertIn("_refresh_album_art_snapshot", app)
         self.assertIn("media changed while artwork was loading", app)
         self.assertIn("config.timeout_ms = 5000", (ROOT / "main/apps/utilities/album_art_stream/album_art_stream.h").read_text())
         self.assertIn("WIFI_CONNECT::connect(HOMEPOD_WIFI_SSID, HOMEPOD_WIFI_PASSWORD, 4000)", app)
         self.assertIn("Show metadata immediately after HA state arrives", app)
-        self.assertIn("drawJpg", app)
+        self.assertIn("drawJpg", (ROOT / "main/apps/utilities/album_art_stream/album_art_stream.h").read_text())
         self.assertIn("entity_picture", app_h)
         self.assertIn("Music Assistant can rotate signed URLs", app)
         self.assertIn("A new title is the reliable track boundary", app)
