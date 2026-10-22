@@ -43,14 +43,14 @@ void WiFi_Scan::onSetup()
 
 void WiFi_Scan::_fetch_glm()
 {
-    _data.glm = GLM_CLIENT::get_quota(GLM_API_KEY);
+    _data.glm = GLM_CLIENT::get_quota(QUOTA_API_BASE_URL, GLM_API_KEY);
     _data.glm_state = _data.glm.ok ? State::OK : State::FAILED;
 }
 
 
 void WiFi_Scan::_fetch_deepseek()
 {
-    _data.balance = DEEPSEEK_CLIENT::get_balance(DEEPSEEK_API_KEY);
+    _data.balance = DEEPSEEK_CLIENT::get_balance(QUOTA_API_BASE_URL);
     _data.ds_state = _data.balance.ok ? State::OK : State::FAILED;
 }
 

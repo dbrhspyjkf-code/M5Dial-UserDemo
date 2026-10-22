@@ -26,7 +26,6 @@
 #include "../app_ble_server/app_ble_server.h"
 #include "../app_timer/app_timer.h"
 #include "../app_sonos/app_sonos.h"
-#include "../app_homepod/app_homepod.h"
 #include "../utilities/weather_client/weather_client.h"
 #include "../utilities/agenda_client/agenda_client.h"
 #include "../utilities/indices_client/indices_client.h"

@@ -17,7 +17,7 @@ using namespace MOONCAKE::USER_APP::SONOS;
 
 namespace
 {
-    constexpr uint32_t POLL_MS = 3000;
+    constexpr uint32_t POLL_MS = 2000;
     constexpr uint32_t PROGRESS_REFRESH_MS = 500;
     constexpr uint32_t MARQUEE_REFRESH_MS = 250;
     constexpr uint32_t VOLUME_DEBOUNCE_MS = 400;
@@ -25,15 +25,50 @@ namespace
     constexpr uint32_t CONTROLS_DISPLAY_MS = 3000;
     constexpr float VOLUME_STEP = 0.05f;
     constexpr int SWIPE_DISTANCE = 50;
+    // Tap band of the status screen's "<" glyph (GUI_Base::_draw_quit_button
+    // draws it at y=215): tapping there leaves the app, the rest retries.
+    constexpr int STATUS_EXIT_TOP_Y = 190;
+    // A single button press may turn out to be the first half of a double
+    // click, so the app waits this long after release before quitting.
+    constexpr uint32_t DOUBLE_CLICK_MS = 350;
+    // Covers: give up quickly on a bad link so the dial stays responsive.
+    constexpr uint32_t ART_RETRY_BACKOFF_MS = 5000;
+    constexpr int ART_MAX_FAILURES_PER_TRACK = 3;
     constexpr int QUEUE_PREVIEW_ROWS = 2;
     constexpr uint8_t ALBUM_ART_DARKEN_ALPHA = 70;
+    /* Dial page order. Each page is one speaker; both live on the same HA
+       instance, so only the entity ids and the queue capability differ.
+       Both pages browse the Music Assistant queue of their own speaker;
+       queue_source is only for taking a speaker back from an external
+       input (the Arc's HDMI/TV), which the HomePod has no equivalent
+       of. */
+    constexpr SONOS::PageCfg PAGE_CFGS[SONOS::PAGE_COUNT] = {
+        {
+            "SONOS", SONOS_HA_BASE_URL, SONOS_HA_TOKEN, SONOS_ENTITY_ID,
 #if defined(SONOS_MA_ENTITY_ID)
-    constexpr const char* MUSIC_ASSISTANT_ENTITY_ID = SONOS_MA_ENTITY_ID;
-    constexpr bool HAS_DEDICATED_MA_ENTITY = true;
+            SONOS_MA_ENTITY_ID,
 #else
-    constexpr const char* MUSIC_ASSISTANT_ENTITY_ID = SONOS_ENTITY_ID;
-    constexpr bool HAS_DEDICATED_MA_ENTITY = false;
+            "",
 #endif
+            true,
+            "Music Assistant Queue"
+        },
+        {
+            "HOMEPOD", SONOS_HA_BASE_URL, SONOS_HA_TOKEN, SONOS_POD_ENTITY_ID,
+#if defined(SONOS_POD_ALT_ENTITY_ID)
+            SONOS_POD_ALT_ENTITY_ID,
+#else
+            "",
+#endif
+            // The HomePod is AirPlay-2-only and MA's airplay provider cannot
+            // deliver audio to it (verified 2026-10-22: MA reports playing,
+            // the device never receives the stream). Its MA queue therefore
+            // only produces silence, so the page keeps the HomePod's own
+            // player and shows a hint instead of a dead list.
+            false,
+            ""
+        },
+    };
 #if defined(SONOS_MA_API_URL) && defined(SONOS_MA_API_TOKEN)
     constexpr const char* MA_API_URL = SONOS_MA_API_URL;
     constexpr const char* MA_TOKEN = SONOS_MA_API_TOKEN;
@@ -44,6 +79,40 @@ namespace
     constexpr bool MA_API_READY = false;
 #endif
     static const char* ART_TAG = "sonos_art";
+
+    /* States where HA/MA is really reporting playback. Anything else
+       (idle/off) still means "reachable, just nothing playing" and must not
+       be mistaken for a connection failure. */
+    bool is_playback_state(const std::string& state, bool ok)
+    {
+        return ok && (state == "playing" || state == "paused" || state == "buffering");
+    }
+
+    /* Carried over from the retired HomePod app: "AirPlay via Home Assistant"
+       is a transport description, not a performer, and MA may leave the track
+       artist empty while the album artist is known. */
+    bool is_airplay_source_label(const std::string& value)
+    {
+        return value == "AirPlay via Home Assistant";
+    }
+
+    std::string performer_from(const HA_CLIENT::MediaPlayerState& media)
+    {
+        if (!media.artist.empty() && !is_airplay_source_label(media.artist))
+        {
+            return media.artist;
+        }
+        if (!media.album_artist.empty() && !is_airplay_source_label(media.album_artist))
+        {
+            return media.album_artist;
+        }
+        return {};
+    }
+
+    bool is_offline_state(const std::string& state)
+    {
+        return state == "unavailable" || state == "unknown";
+    }
 
     std::string make_art_key(const SONOS::Data_t& data)
     {
@@ -102,6 +171,8 @@ void AppSonos::onSetup()
     _data.hal = static_cast<HAL::HAL*>(getUserData());
     _data.state = State::CONNECTING;
     _data.view = View::NOW_PLAYING;
+    _data.page = SONOS::Page::SONOS;
+    _data.alt_source_active = false;
     _data.error_message.clear();
     _data.queue_message.clear();
     _data.media_state.clear();
@@ -127,43 +198,137 @@ void AppSonos::onSetup()
     _data.controls_visible = false;
     _data.poll_fail_count = 0;
     _data.volume_dirty = false;
+    _data.muted = false;
+    _data.volume_up_intent = false;
+    _data.external_input = false;
     _data.last_volume_change_ms = 0;
+}
+
+const SONOS::PageCfg& AppSonos::_page() const
+{
+    return PAGE_CFGS[static_cast<int>(_data.page)];
+}
+
+void AppSonos::_switch_page(int direction)
+{
+    const int next = static_cast<int>(_data.page) + direction;
+    if (next < 0 || next >= PAGE_COUNT)
+    {
+        // Clamped carousel: turning past either end does nothing, so a dial
+        // that gets nudged twice cannot bounce back and forth.
+        return;
+    }
+
+    // A volume change still inside its debounce window belongs to the
+    // speaker we are leaving - flush it before the page (and entity) changes.
+    if (_data.volume_dirty)
+    {
+        _push_volume();
+    }
+
+    _data.page = static_cast<Page>(next);
+    _data.state = State::CONNECTING;
+    _data.view = View::NOW_PLAYING;
+    _data.error_message.clear();
+    _data.queue_message.clear();
+    _data.queue.clear();
+    _data.poll_fail_count = 0;
+    _data.volume_dirty = false;
+    _data.muted = false;
+    _data.volume_up_intent = false;
+    _data.external_input = false;
+    _data.alt_source_active = false;
+    _data.media_state.clear();
+    _data.title.clear();
+    _data.artist.clear();
+    _data.entity_picture.clear();
+    _data.entity_picture_local.clear();
+    _data.media_position = 0.0f;
+    _data.media_duration = 0.0f;
+    _data.media_position_updated_at.clear();
+    _data.position_received_ms = 0;
+    _data.art_key.clear();
+    _data.has_album_art = false;
+    _data.art_fail_count = 0;
+    _data.art_retry_after_ms = 0;
+    _data.marquee_offset_px = 0;
+    _data.last_marquee_render_ms = millis();
+    _data.last_progress_render_ms = 0;
+    _data.controls_visible = false;
+    _data.controls_visible_until_ms = 0;
+    _data.volume_display_until_ms = 0;
+    _gui.resetQueueScroll(0);
+    _gui.setTabs(PAGE_CFGS[0].label, PAGE_CFGS[1].label, next);
+
+    // The new page needs a fresh state read: its speaker may be playing,
+    // idle, or the configured entity may not exist at all.
+    _render();
+    _refresh_state();
+    if (_data.state == State::ERROR)
+    {
+        _render();
+        return;
+    }
+    _data.state = State::POLLING;
+    _data.last_poll_ms = millis();
+    _render();
+    if (_refresh_album_art_snapshot())
+    {
+        _render();
+    }
 }
 
 void AppSonos::_refresh_state()
 {
+    const PageCfg& cfg = _page();
     HA_CLIENT::MediaPlayerState media = HA_CLIENT::get_state(
-        SONOS_HA_BASE_URL, SONOS_HA_TOKEN, SONOS_ENTITY_ID);
+        cfg.base_url, cfg.token, cfg.entity_id);
 
-#if defined(SONOS_MA_ENTITY_ID)
-    // The native Sonos entity can drop to "unavailable" (router/firmware
-    // churn) while the MA player keeps streaming. Follow whichever source
-    // is actually playing; the native entity keeps priority when healthy.
-    _data.ma_source_active = false;
-    if (!media.ok || (media.state != "playing" && media.state != "paused"))
+    // A page may have a second entity for the same speaker (native Sonos vs
+    // Music Assistant, or MA vs a direct AirPlay target). Follow whichever
+    // entity is actually playing; the primary keeps priority when healthy.
+    //
+    // Idle is a normal state, not a failure: with nothing playing the entity
+    // keeps reporting the last track and "idle". Accepting only
+    // playing/paused used to leave media.ok false, which the app reported as
+    // "HOME ASSISTANT OFFLINE" after three polls and then refused to leave.
+    _data.alt_source_active = false;
+    if (cfg.alt_entity_id[0] != '\0' && !is_playback_state(media.state, media.ok))
     {
-        const HA_CLIENT::MediaPlayerState ma_state = HA_CLIENT::get_state(
-            SONOS_HA_BASE_URL, SONOS_HA_TOKEN, SONOS_MA_ENTITY_ID);
-        if (ma_state.ok &&
-            (ma_state.state == "playing" || ma_state.state == "paused"))
+        const HA_CLIENT::MediaPlayerState alt_state = HA_CLIENT::get_state(
+            cfg.base_url, cfg.token, cfg.alt_entity_id);
+        if (is_playback_state(alt_state.state, alt_state.ok) ||
+            (!media.ok && alt_state.ok))
         {
-            media = ma_state;
-            _data.ma_source_active = true;
+            media = alt_state;
+            _data.alt_source_active = true;
         }
     }
-#endif
     if (!media.ok)
     {
         ++_data.poll_fail_count;
         if (_data.poll_fail_count >= 3)
         {
             _data.state = State::ERROR;
-            _data.error_message = "HOME ASSISTANT OFFLINE";
+            // 404 means the configured entity no longer exists in HA (renamed
+            // or integration removed) - a completely different problem from an
+            // unreachable server, and it never fixes itself by retrying.
+            _data.error_message = media.http_status == 404
+                ? "ENTITY NOT FOUND" : "HOME ASSISTANT OFFLINE";
         }
         return;
     }
 
     _data.poll_fail_count = 0;
+
+    // The speaker itself is gone (powered off / dropped off the network).
+    // Keep polling so the player view comes back on its own once it returns.
+    if (is_offline_state(media.state))
+    {
+        _data.state = State::ERROR;
+        _data.error_message = "SPEAKER OFFLINE";
+        return;
+    }
     if (_data.title != media.title)
     {
         _data.marquee_offset_px = 0;
@@ -171,12 +336,38 @@ void AppSonos::_refresh_state()
     }
     _data.media_state = media.state;
     _data.title = media.title;
-    _data.artist = media.artist;
-    _data.entity_picture = media.entity_picture;
+    _data.artist = performer_from(media);
+    // Where to load the cover from:
+    //  - A CDN we can rewrite (Apple mzstatic / QQ) is best: album_art_stream
+    //    turns it into a ~9-14 KB 150x150 JPEG over plain HTTP, so there is
+    //    no TLS handshake (which kept failing with status -1 here) and no
+    //    200 KB download.
+    //  - Anything else (HA-hosted art, unknown CDNs) goes through HA's own
+    //    media proxy: plain HTTP on the LAN, and LGFX decimates the original
+    //    down to the 240px canvas with a fixed 3.9 KB decoder pool.
+    const bool rewritable_cdn = media.entity_picture.rfind("http", 0) == 0 &&
+        (media.entity_picture.find("mzstatic.com/image/thumb/") != std::string::npos ||
+         media.entity_picture.find("y.qq.com/") != std::string::npos ||
+         media.entity_picture.find("y.gtimg.cn/") != std::string::npos);
+    _data.entity_picture = (rewritable_cdn || media.entity_picture_local.empty())
+        ? media.entity_picture
+        : media.entity_picture_local;
+    _data.entity_picture_local = media.entity_picture_local;
     _data.media_position = media.media_position;
     _data.media_duration = media.media_duration;
     _data.media_position_updated_at = media.media_position_updated_at;
     _data.position_received_ms = millis();
+    _data.muted = media.muted;
+    // "app_id: tv" means the Arc is playing its HDMI input, not our queue.
+    // HA keeps state "playing" and media_title "TV Audio" in that case, which
+    // used to be rendered as a normal track with controls that returned 500.
+    _data.external_input = media.app_id == "tv" && cfg.queue_source[0] != '\0';
+    if (_data.external_input)
+    {
+        // The play button is the one-tap way back to the queue: keep it up.
+        _data.controls_visible = true;
+        _data.controls_visible_until_ms = millis() + CONTROLS_DISPLAY_MS;
+    }
     if (!_data.volume_dirty)
     {
         _data.volume = media.volume;
@@ -185,19 +376,27 @@ void AppSonos::_refresh_state()
 
 const char* AppSonos::_control_entity_id() const
 {
-#if defined(SONOS_MA_ENTITY_ID)
-    if (_data.ma_source_active)
+    const PageCfg& cfg = _page();
+    if (cfg.alt_entity_id[0] != '\0' && _data.alt_source_active)
     {
-        return SONOS_MA_ENTITY_ID;
+        return cfg.alt_entity_id;
     }
-#endif
-    return SONOS_ENTITY_ID;
+    return cfg.entity_id;
 }
 
 bool AppSonos::_refresh_album_art()
 {
     const std::string key = make_art_key(_data);
     if (key == _data.art_key)
+    {
+        return false;
+    }
+
+    // A failing cover must not hog the main loop: the whole fetch+decode runs
+    // synchronously, and retrying on every poll made the dial feel dead
+    // (2026-10-22). Back off between attempts and stop after a few failures
+    // for this track; a new track resets the counter.
+    if (static_cast<int32_t>(millis() - _data.art_retry_after_ms) < 0)
     {
         return false;
     }
@@ -211,8 +410,19 @@ bool AppSonos::_refresh_album_art()
 
     // External covers (e.g. Music Assistant -> y.qq.com) are HTTPS; the
     // fetch + decode must run on core 1 - see ALBUM_ART::draw_via_app_cpu.
-    if (ALBUM_ART::draw_via_app_cpu(_data.hal->canvas, SONOS_HA_BASE_URL,
-                                    SONOS_HA_TOKEN, _data.entity_picture))
+    bool drew = ALBUM_ART::draw_via_app_cpu(_data.hal->canvas, _page().base_url,
+                                            _page().token, _data.entity_picture);
+    if (!drew && !_data.entity_picture_local.empty() &&
+        _data.entity_picture_local != _data.entity_picture)
+    {
+        // The small CDN copy is preferred, but this device does fail to
+        // resolve the CDN host now and then ("Connection failed, sock < 0").
+        // HA's own proxy lives on the LAN, so it always works - just bigger.
+        ESP_LOGW(ART_TAG, "cdn cover failed, falling back to the HA proxy");
+        drew = ALBUM_ART::draw_via_app_cpu(_data.hal->canvas, _page().base_url,
+                                           _page().token, _data.entity_picture_local);
+    }
+    if (drew)
     {
         _data.hal->canvas->fillRectAlpha(0, 0, 240, 240, ALBUM_ART_DARKEN_ALPHA, TFT_BLACK);
         _data.has_album_art = true;
@@ -222,8 +432,19 @@ bool AppSonos::_refresh_album_art()
     }
 
     ESP_LOGW(ART_TAG, "album-art JPEG decode failed");
-    // Retry a transient media-proxy failure on the next HA poll.
-    _data.art_key.clear();
+    ++_data.art_fail_count;
+    if (_data.art_fail_count >= ART_MAX_FAILURES_PER_TRACK)
+    {
+        // Stop hammering: keep the placeholder and wait for a new track.
+        ESP_LOGW(ART_TAG, "giving up on this cover after %d attempts",
+                 _data.art_fail_count);
+        _data.art_key = key;
+    }
+    else
+    {
+        _data.art_retry_after_ms = millis() + ART_RETRY_BACKOFF_MS;
+        _data.art_key.clear();
+    }
     return true;
 }
 
@@ -287,12 +508,18 @@ void AppSonos::onCreate()
     _log("onCreate");
     _data.state = State::CONNECTING;
     _data.view = View::NOW_PLAYING;
+    _data.page = SONOS::Page::SONOS;
+    _data.alt_source_active = false;
+    _gui.setTabs(PAGE_CFGS[0].label, PAGE_CFGS[1].label,
+                 static_cast<int>(_data.page));
     _data.queue.clear();
     _data.queue_message.clear();
     _data.queue_selected_index = 0;
     _data.last_queue_render_ms = 0;
     _data.art_key.clear();
     _data.has_album_art = false;
+    _data.art_fail_count = 0;
+    _data.art_retry_after_ms = 0;
     _data.marquee_offset_px = 0;
     _data.last_marquee_render_ms = 0;
     _data.controls_visible = false;
@@ -330,6 +557,15 @@ void AppSonos::_open_queue()
     {
         return;
     }
+    if (!_page().has_queue)
+    {
+        // No browsable queue on this speaker: say it once instead of letting
+        // the swipe look broken.
+        _data.view = View::QUEUE_ERROR;
+        _data.queue_message = "NO MA QUEUE HERE";
+        _render();
+        return;
+    }
 
     _data.view = View::QUEUE_LOADING;
     _data.controls_visible = false;
@@ -348,15 +584,15 @@ void AppSonos::_open_queue()
 
     // Step 1 (HA): queue header - queue_id, current_index, total count.
     const bool header_ok = HA_CLIENT::get_music_assistant_queue(
-        SONOS_HA_BASE_URL, SONOS_HA_TOKEN, MUSIC_ASSISTANT_ENTITY_ID, _data.queue);
+        _page().base_url, _page().token, _page().entity_id, _data.queue);
     if (!header_ok)
     {
         _data.view = View::QUEUE_ERROR;
         _data.queue_message = _data.queue.truncated ? "QUEUE TOO LARGE"
-            : (HAS_DEDICATED_MA_ENTITY ? "MA QUEUE UNAVAILABLE" : "SET MA PLAYER ID");
+            : "MA QUEUE UNAVAILABLE";
         if (!_data.queue.truncated)
         {
-            HA_CLIENT::log_media_player_entities(SONOS_HA_BASE_URL, SONOS_HA_TOKEN);
+            HA_CLIENT::log_media_player_entities(_page().base_url, _page().token);
         }
         _render();
         return;
@@ -427,7 +663,7 @@ void AppSonos::_play_selected_queue_item()
     if (!played)
     {
         played = HA_CLIENT::play_music_assistant_item(
-            SONOS_HA_BASE_URL, SONOS_HA_TOKEN, MUSIC_ASSISTANT_ENTITY_ID, item.uri);
+            _page().base_url, _page().token, _page().entity_id, item.uri);
     }
     if (!played)
     {
@@ -454,23 +690,52 @@ bool AppSonos::_handle_encoder_button()
         return false;
     }
 
+    // Press, then wait for the release so the click is consumed exactly once.
     while (!_data.hal->encoder.btn.read())
     {
         delay(5);
     }
+    const uint32_t released_ms = millis();
 
-    if (_data.state != State::POLLING)
+    // Double click = flip between the Sonos and HomePod pages. Watch for a
+    // second press inside the window; that is the only reason a single press
+    // is not handled immediately.
+    bool double_click = false;
+    while (millis() - released_ms < DOUBLE_CLICK_MS)
     {
+        if (!_data.hal->encoder.btn.read())
+        {
+            while (!_data.hal->encoder.btn.read())
+            {
+                delay(5);
+            }
+            double_click = true;
+            break;
+        }
+        delay(5);
+    }
+
+    if (double_click)
+    {
+        // Works from every state, including the error screen: if one
+        // speaker's entity is broken, flipping to the other page is the way
+        // to reach a working player without leaving the app.
+        _switch_page(_data.page == SONOS::Page::SONOS ? 1 : -1);
         return true;
     }
-    if (_data.view == View::QUEUE)
+
+    // Quitting must never depend on app state: on the error screen (and while
+    // connecting) the button used to be swallowed, so a HA failure left the
+    // user trapped in Sonos with no way back to the launcher. Same convention
+    // as every other app - a single press quits, except in the queue list
+    // where it plays the highlighted track.
+    if (_data.state == State::POLLING && _data.view == View::QUEUE)
     {
         _play_selected_queue_item();
+        return true;
     }
-    else if (_data.view == View::NOW_PLAYING)
-    {
-        destroyApp();
-    }
+
+    destroyApp();
     return true;
 }
 
@@ -508,12 +773,93 @@ void AppSonos::_handle_encoder()
         return;
     }
 
-    const float step = _data.hal->encoder.getDirection() < 1 ? VOLUME_STEP : -VOLUME_STEP;
+    // Dial = volume, as before. Page switching lives on the button's double
+    // click, so the two gestures never compete for the same hardware.
+    const bool raise = _data.hal->encoder.getDirection() < 1;
+    const float step = raise ? VOLUME_STEP : -VOLUME_STEP;
     _data.volume = std::max(0.0f, std::min(1.0f, _data.volume + step));
+    // Any upward asking counts, even at 100%: the point is that the user
+    // wants sound, which is what clears a mute.
+    if (raise)
+    {
+        _data.volume_up_intent = true;
+    }
     _data.volume_dirty = true;
     _data.last_volume_change_ms = millis();
     _data.volume_display_until_ms = millis() + VOLUME_DISPLAY_MS;
     _render(false);
+}
+
+bool AppSonos::_push_volume()
+{
+    // A muted speaker still accepts volume_level but stays silent, which looks
+    // exactly like "volume does nothing". Raising the volume therefore also
+    // clears the mute (the Sonos app and iOS remotes behave the same way);
+    // lowering it leaves the mute alone, so a deliberately silenced speaker
+    // does not suddenly make noise.
+    if (_data.muted && _data.volume_up_intent)
+    {
+        if (HA_CLIENT::set_mute(_page().base_url, _page().token,
+                                _control_entity_id(), false))
+        {
+            _data.muted = false;
+        }
+    }
+    _data.volume_up_intent = false;
+
+    if (!HA_CLIENT::set_volume(_page().base_url, _page().token,
+                               _control_entity_id(), _data.volume))
+    {
+        _data.state = State::ERROR;
+        _data.error_message = "VOLUME UPDATE FAILED";
+        _render();
+        return false;
+    }
+    _data.volume_dirty = false;
+    return true;
+}
+
+bool AppSonos::_reclaim_queue()
+{
+    const PageCfg& cfg = _page();
+    if (cfg.queue_source[0] == '\0')
+    {
+        return false;
+    }
+
+    // Take the speaker back from the TV/HDMI input and resume the queue. MA
+    // reports "playing" while the Arc sits on its HDMI input, so pressing a
+    // control there used to just fail with HTTP 500.
+    const bool selected = HA_CLIENT::select_source(cfg.base_url, cfg.token,
+                                                   cfg.entity_id, cfg.queue_source);
+    if (!selected)
+    {
+        ESP_LOGW(_tag, "select_source %s failed", cfg.queue_source);
+        return false;
+    }
+
+    // The TV hands its own mute down over CEC, so a reclaimed speaker would
+    // resume playing while still muted (verified on the Arc: playing, muted 1,
+    // no sound). Clear it before starting playback.
+    if (_data.muted)
+    {
+        if (HA_CLIENT::set_mute(cfg.base_url, cfg.token, cfg.entity_id, false))
+        {
+            _data.muted = false;
+        }
+        else
+        {
+            ESP_LOGW(_tag, "unmute after reclaim failed");
+        }
+    }
+
+    HA_CLIENT::call_service(cfg.base_url, cfg.token, "media_player", "media_play",
+                            cfg.entity_id);
+    _data.external_input = false;
+    _data.controls_visible_until_ms = millis() + CONTROLS_DISPLAY_MS;
+    // Poll right away: the player needs a moment to report the new source.
+    _data.last_poll_ms = millis() - POLL_MS;
+    return true;
 }
 
 void AppSonos::_handle_volume_debounce()
@@ -523,15 +869,7 @@ void AppSonos::_handle_volume_debounce()
         return;
     }
 
-    if (!HA_CLIENT::set_volume(SONOS_HA_BASE_URL, SONOS_HA_TOKEN,
-                               _control_entity_id(), _data.volume))
-    {
-        _data.state = State::ERROR;
-        _data.error_message = "VOLUME UPDATE FAILED";
-        _render();
-        return;
-    }
-    _data.volume_dirty = false;
+    _push_volume();
 }
 
 void AppSonos::_handle_volume_indicator_timeout()
@@ -550,7 +888,9 @@ void AppSonos::_handle_volume_indicator_timeout()
 
 void AppSonos::_handle_controls_timeout()
 {
-    if (!_data.controls_visible || _data.controls_visible_until_ms == 0 ||
+    // While the TV owns the speaker the play button is the way back to the
+    // queue, so it stays on screen instead of fading out.
+    if (_data.external_input || !_data.controls_visible || _data.controls_visible_until_ms == 0 ||
         static_cast<int32_t>(millis() - _data.controls_visible_until_ms) < 0)
     {
         return;
@@ -585,7 +925,16 @@ void AppSonos::_handle_touch()
 
     if (_data.state == State::ERROR)
     {
-        onCreate();
+        // Bottom strip (where the status screen draws "<") exits to the
+        // launcher; a tap anywhere else retries the connection.
+        if (start_y >= STATUS_EXIT_TOP_Y)
+        {
+            destroyApp();
+        }
+        else
+        {
+            onCreate();
+        }
         return;
     }
     if (_data.state != State::POLLING)
@@ -597,6 +946,8 @@ void AppSonos::_handle_touch()
     const int delta_y = end_y - start_y;
     const bool horizontal_swipe = std::abs(delta_x) >= SWIPE_DISTANCE &&
                                   std::abs(delta_x) > std::abs(delta_y);
+    const bool vertical_swipe = std::abs(delta_y) >= SWIPE_DISTANCE &&
+                                std::abs(delta_y) > std::abs(delta_x);
     if (horizontal_swipe)
     {
         if (_data.view == View::NOW_PLAYING && delta_x < 0)
@@ -607,6 +958,30 @@ void AppSonos::_handle_touch()
         {
             _close_queue();
         }
+        return;
+    }
+
+    // The dial flips pages, so volume lives on a vertical swipe: up is louder,
+    // roughly VOLUME_STEP per half swipe distance.
+    if (vertical_swipe)
+    {
+        if (_data.view != View::NOW_PLAYING)
+        {
+            return;
+        }
+        const int steps = std::max(1, std::abs(delta_y) / (SWIPE_DISTANCE / 2));
+        const float delta = VOLUME_STEP * static_cast<float>(steps);
+        const bool raise = delta_y < 0;
+        _data.volume = std::max(0.0f, std::min(1.0f,
+            raise ? _data.volume + delta : _data.volume - delta));
+        if (raise)
+        {
+            _data.volume_up_intent = true;
+        }
+        _data.volume_dirty = true;
+        _data.last_volume_change_ms = millis();
+        _data.volume_display_until_ms = millis() + VOLUME_DISPLAY_MS;
+        _render(false);
         return;
     }
 
@@ -653,13 +1028,21 @@ void AppSonos::_handle_touch()
         _data.controls_visible_until_ms = 0;
         _render(false);
     }
-    else if (!HA_CLIENT::call_service(SONOS_HA_BASE_URL, SONOS_HA_TOKEN,
+    else if (_data.external_input)
+    {
+        // Any control tap while the TV owns the speaker means "give me my
+        // music back": switch the input back to the MA queue and play.
+        _reclaim_queue();
+    }
+    else if (!HA_CLIENT::call_service(_page().base_url, _page().token,
                                       "media_player", service,
                                       _control_entity_id()))
     {
-        _data.state = State::ERROR;
-        _data.error_message = "PLAYBACK UPDATE FAILED";
-        _render();
+        // A control can legitimately fail (MA answers 500 when there is no
+        // queue to act on). Do not blank the whole app into the error screen
+        // for that - re-read the state shortly instead.
+        ESP_LOGW(_tag, "%s failed", service);
+        _data.last_poll_ms = millis() - POLL_MS;
     }
     else
     {
@@ -670,20 +1053,66 @@ void AppSonos::_handle_touch()
 
 void AppSonos::_handle_poll()
 {
-    if (_data.state != State::POLLING || _data.view != View::NOW_PLAYING ||
+    const bool recovering = _data.state == State::ERROR;
+    if ((_data.state != State::POLLING && !recovering) ||
+        _data.view != View::NOW_PLAYING ||
         millis() - _data.last_poll_ms < POLL_MS)
     {
         return;
     }
 
     _data.last_poll_ms = millis();
+    if (recovering)
+    {
+        // An HA/network/speaker blip should heal by itself instead of
+        // parking the app on the error screen until someone taps it.
+        _refresh_state();
+        if (_data.state == State::ERROR)
+        {
+            return;
+        }
+        _data.state = State::POLLING;
+        _data.poll_fail_count = 0;
+        _data.last_marquee_render_ms = millis();
+        // The status screen painted over the cover canvas, so force a reload
+        // instead of keeping has_album_art for pixels that no longer exist.
+        _data.has_album_art = false;
+        _data.art_key.clear();
+        _render();
+        if (_refresh_album_art_snapshot())
+        {
+            _render();
+        }
+        return;
+    }
+
     const std::string old_title = _data.title;
     const std::string old_artist = _data.artist;
+    const bool old_muted = _data.muted;
+    const bool old_external = _data.external_input;
     _refresh_state();
-    const bool metadata_changed = old_title != _data.title || old_artist != _data.artist;
+
+    /* Paint the new metadata BEFORE the artwork. The cover is a ~200 KB LAN
+       download plus a JPEG decode, and doing that first made every track
+       change sit on the previous frame for hundreds of milliseconds (the
+       ai-passport player updates the text immediately and drops the cover in
+       afterwards). 2026-10-22 */
+    const bool metadata_changed = old_title != _data.title || old_artist != _data.artist ||
+                                  old_muted != _data.muted ||
+                                  old_external != _data.external_input;
+    if (metadata_changed)
+    {
+        _render();
+    }
+
+    // Cover art last; _refresh_album_art_snapshot() may also re-read the state
+    // when the track changed while the JPEG was in flight.
     const bool background_changed = _refresh_album_art_snapshot();
-    const bool final_metadata_changed = old_title != _data.title || old_artist != _data.artist;
-    _render(background_changed || metadata_changed || final_metadata_changed);
+    const bool late_metadata_changed = old_title != _data.title || old_artist != _data.artist;
+    if (background_changed || late_metadata_changed)
+    {
+        _render();
+    }
 }
 
 void AppSonos::_handle_queue_anim()
@@ -729,7 +1158,7 @@ void AppSonos::_render(bool full_frame)
 {
     if (_data.state == State::CONNECTING)
     {
-        _gui.renderStatus("CONNECTING...", "SONOS");
+        _gui.renderStatus("CONNECTING...", _page().label);
         return;
     }
     if (_data.state == State::ERROR)
@@ -761,16 +1190,22 @@ void AppSonos::_render(bool full_frame)
     if (full_frame)
     {
         _gui.renderPlayingWithOverlay(_data.title, _data.artist, _data.has_album_art,
-                                      _data.media_state == "playing", volume_percent,
-                                      position_seconds, _data.media_duration,
+                                      _data.media_state == "playing" && !_data.external_input,
+                                      volume_percent,
+                                      position_seconds,
+                                      _data.external_input ? 0.0f : _data.media_duration,
                                       _data.controls_visible, show_volume,
-                                      _data.marquee_offset_px);
+                                      _data.marquee_offset_px, _data.muted,
+                                      _data.external_input);
     }
     else
     {
-        _gui.renderBottomOverlay(volume_percent, _data.media_state == "playing",
-                                 position_seconds, _data.media_duration,
-                                 _data.controls_visible, show_volume);
+        _gui.renderBottomOverlay(volume_percent,
+                                 _data.media_state == "playing" && !_data.external_input,
+                                 position_seconds,
+                                 _data.external_input ? 0.0f : _data.media_duration,
+                                 _data.controls_visible, show_volume, _data.muted,
+                                 _data.external_input);
     }
 }
 

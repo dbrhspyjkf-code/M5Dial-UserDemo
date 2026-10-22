@@ -5,7 +5,6 @@
 #include <cstdio>
 #include <cstring>
 #include "esp_http_client.h"
-#include "esp_crt_bundle.h"
 #include "esp_log.h"
 #include "cJSON.h"
 
@@ -36,27 +35,36 @@ namespace DEEPSEEK_CLIENT
         return ESP_OK;
     }
 
-    BalanceInfo get_balance(const char* api_key)
+    BalanceInfo get_balance(const char* base_url)
     {
         BalanceInfo result;
+        if (base_url == nullptr || base_url[0] == '\0')
+        {
+            ESP_LOGE(TAG, "get_balance: no base url configured");
+            return result;
+        }
 
-        char auth[128];
-        snprintf(auth, sizeof(auth), "Bearer %s", api_key);
+        char url[160];
+        snprintf(url, sizeof(url), "%s/api/deepseek/balance", base_url);
 
         ResponseBuffer resp_buf;
         resp_buf.len = 0;
         resp_buf.data[0] = '\0';
 
+        /* LAN HTTP only - no TLS, so no cert bundle and no bearer key. */
         esp_http_client_config_t config = {};
-        config.url = "https://api.deepseek.com/user/balance";
+        config.url = url;
         config.method = HTTP_METHOD_GET;
-        config.timeout_ms = 10000;
+        config.timeout_ms = 5000;
         config.event_handler = _http_event_handler;
         config.user_data = &resp_buf;
-        config.crt_bundle_attach = esp_crt_bundle_attach;
 
         esp_http_client_handle_t client = esp_http_client_init(&config);
-        esp_http_client_set_header(client, "Authorization", auth);
+        if (client == nullptr)
+        {
+            ESP_LOGE(TAG, "get_balance: client init failed");
+            return result;
+        }
         esp_http_client_set_header(client, "Accept", "application/json");
         esp_err_t err = esp_http_client_perform(client);
         int status = esp_http_client_get_status_code(client);
@@ -75,28 +83,36 @@ namespace DEEPSEEK_CLIENT
             return result;
         }
 
-        cJSON* available = cJSON_GetObjectItem(root, "is_available");
-        result.is_available = cJSON_IsTrue(available);
-
-        cJSON* infos = cJSON_GetObjectItem(root, "balance_infos");
-        cJSON* info = cJSON_GetArrayItem(infos, 0);
-        if (!cJSON_IsObject(info))
+        /* Server payload is flat:
+           {"ok":true,"currency":"CNY","total_balance":"48.91",
+            "granted_balance":"0.00","topped_up_balance":"48.91"} */
+        cJSON* ok = cJSON_GetObjectItem(root, "ok");
+        if (!cJSON_IsTrue(ok))
         {
+            cJSON* err_msg = cJSON_GetObjectItem(root, "error");
+            ESP_LOGW(TAG, "server has no balance: %s",
+                     cJSON_IsString(err_msg) ? err_msg->valuestring : "unknown");
             cJSON_Delete(root);
             return result;
         }
 
-        cJSON* currency = cJSON_GetObjectItem(info, "currency");
+        cJSON* currency = cJSON_GetObjectItem(root, "currency");
         if (cJSON_IsString(currency)) result.currency = currency->valuestring;
 
-        cJSON* total = cJSON_GetObjectItem(info, "total_balance");
+        cJSON* total = cJSON_GetObjectItem(root, "total_balance");
         if (cJSON_IsString(total)) result.total_balance = total->valuestring;
 
-        cJSON* granted = cJSON_GetObjectItem(info, "granted_balance");
+        cJSON* granted = cJSON_GetObjectItem(root, "granted_balance");
         if (cJSON_IsString(granted)) result.granted_balance = granted->valuestring;
 
-        cJSON* topped_up = cJSON_GetObjectItem(info, "topped_up_balance");
+        cJSON* topped_up = cJSON_GetObjectItem(root, "topped_up_balance");
         if (cJSON_IsString(topped_up)) result.topped_up_balance = topped_up->valuestring;
+
+        /* The LAN endpoint does not proxy the arrears flag; a successful
+           balance read means the account is usable. Honour the flag if a
+           future server version starts sending it. */
+        cJSON* available = cJSON_GetObjectItem(root, "is_available");
+        result.is_available = cJSON_IsBool(available) ? cJSON_IsTrue(available) : true;
 
         cJSON_Delete(root);
         result.ok = true;

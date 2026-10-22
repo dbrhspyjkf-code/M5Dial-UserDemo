@@ -21,6 +21,14 @@
 
 namespace ALBUM_ART
 {
+    /* Must hold the sharpest rendition we ask for: Apple 240x240 is ~21.3 KB
+       (measured 2026-10-22). QQ's next usable rendition is R300x300 at
+       ~25.8 KB, which does not fit here, so QQ falls back to R150 in that
+       case. Kept at 24 KB so the static buffer does not eat the heap other
+       apps need for TLS handshakes. */
+    constexpr size_t HTTPS_STAGE_BYTES = 24 * 1024;
+    constexpr bool STAGE_FITS_QQ300 = HTTPS_STAGE_BYTES >= 26 * 1024;
+
     class Stream final : public lgfx::DataWrapper
     {
         public:
@@ -43,18 +51,98 @@ namespace ALBUM_ART
                 // fragmented heap. 150x150 JPEGs are ~14 KB and still
                 // fill the 240x240 darkened background (verified 2026-10-17:
                 // http://y.qq.com R150x150 -> 200, 14 KB).
-                if (picture.rfind("https://y.qq.com/music/photo_new/", 0) == 0)
+                // QQ Music's cover CDN. It answers plain HTTP and serves the
+                // same art in fixed renditions encoded in the file name
+                // (T002R500x500M000...jpg), so any "R<w>x<h>" is rewritten to
+                // R300x300 (or R150x150 when the staging buffer cannot hold
+                // R300): visibly sharper than the old R150, verified
+                // 2026-10-22. Matching
+                // the whole host (not just /music/photo_new/) also covers
+                // http:// URLs and the y.gtimg.cn alias.
+                const bool qq_cdn = picture.find("y.qq.com/") != std::string::npos ||
+                                    picture.find("y.gtimg.cn/") != std::string::npos;
+                if (qq_cdn)
                 {
-                    picture.replace(0, 8, "http://");
-                    const char* renditions[] = {"R800x800", "R500x500", "R300x300"};
-                    for (const char* rendition : renditions)
+                    if (picture.rfind("https://", 0) == 0)
                     {
-                        for (size_t pos = picture.find(rendition);
-                             pos != std::string::npos;
-                             pos = picture.find(rendition, pos + 1))
+                        picture.replace(0, 8, "http://");
+                    }
+                    size_t pos = 0;
+                    while ((pos = picture.find('R', pos)) != std::string::npos)
+                    {
+                        size_t digits = 0;
+                        while (pos + 1 + digits < picture.size() &&
+                               picture[pos + 1 + digits] >= '0' &&
+                               picture[pos + 1 + digits] <= '9')
                         {
-                            picture.replace(pos, strlen(rendition), "R150x150");
+                            ++digits;
                         }
+                        const size_t x_pos = pos + 1 + digits;
+                        if (digits == 0 || x_pos >= picture.size() || picture[x_pos] != 'x')
+                        {
+                            ++pos;
+                            continue;
+                        }
+                        size_t height_digits = 0;
+                        while (x_pos + 1 + height_digits < picture.size() &&
+                               picture[x_pos + 1 + height_digits] >= '0' &&
+                               picture[x_pos + 1 + height_digits] <= '9')
+                        {
+                            ++height_digits;
+                        }
+                        if (height_digits == 0)
+                        {
+                            ++pos;
+                            continue;
+                        }
+                        const size_t length = (x_pos + 1 + height_digits) - pos;
+                        // QQ only ships fixed renditions (R150/R300/R500/...);
+                        // R240 answers 404, so take R300 and let the affine
+                        // scaler pull it down to 240.
+                        picture.replace(pos, length,
+                                        STAGE_FITS_QQ300 ? "R300x300" : "R150x150");
+                        pos += 8;
+                    }
+                }
+
+                // Apple's artwork CDN serves any rendition from the same
+                // path (.../1000x1000bb.jpg). Music Assistant's iTunes
+                // artwork provider fills entity_picture with the 1000x1000
+                // original: ~220 KB, which the 16 KB HTTPS staging buffer
+                // rejects outright, and whose decode also wants a work
+                // buffer proportional to its width. Ask for 150x150
+                // (11-12 KB, verified 2026-10-22) - still enough to fill
+                // the 240x240 darkened background, same trade-off as the QQ
+                // rewrite above. Without this the Sonos page showed no cover
+                // once MA switched to Apple artwork.
+                if (picture.find("mzstatic.com/image/thumb/") != std::string::npos)
+                {
+                    const size_t slash = picture.rfind('/');
+                    if (slash != std::string::npos)
+                    {
+                        const std::string tail = picture.substr(slash + 1);
+                        constexpr const char* kSuffix = "bb.jpg";
+                        constexpr size_t kSuffixLen = 6;
+                        if (tail.find('x') != std::string::npos &&
+                            tail.size() > kSuffixLen &&
+                            tail.compare(tail.size() - kSuffixLen, kSuffixLen,
+                                         kSuffix) == 0)
+                        {
+                            picture.erase(slash + 1);
+                            // 240 matches the canvas 1:1, so nothing is
+                            // upscaled: the old 150x150 looked soft.
+                            picture += "240x240bb.jpg";
+                        }
+                    }
+
+                    // Apple's thumbnail CDN also answers plain HTTP with no
+                    // redirect (verified 2026-10-22: http .../150x150bb.jpg ->
+                    // 200, 8.7 KB). Skipping TLS removes the handshake that
+                    // failed with status -1 on this device's fragmented heap
+                    // and lets the cover stream-decode with no staging buffer.
+                    if (picture.rfind("https://", 0) == 0)
+                    {
+                        picture.replace(0, 8, "http://");
                     }
                 }
 
@@ -128,12 +216,26 @@ namespace ALBUM_ART
                     return 0;
                 }
 
-                const int received = esp_http_client_read(_client, reinterpret_cast<char*>(buffer), length);
-                if (received > 0)
+                // On a weak link esp_http_client_read can come back empty
+                // between TCP segments. Returning 0 there made tjpgd treat it
+                // as end-of-file and the decode failed mid-image, so retry a
+                // few times before declaring EOF.
+                for (int attempt = 0; attempt < 4; ++attempt)
                 {
-                    _position += received;
+                    const int received = esp_http_client_read(
+                        _client, reinterpret_cast<char*>(buffer), length);
+                    if (received > 0)
+                    {
+                        _position += received;
+                        return received;
+                    }
+                    if (esp_http_client_is_complete_data_received(_client))
+                    {
+                        break;
+                    }
+                    vTaskDelay(pdMS_TO_TICKS(20));
                 }
-                return received > 0 ? received : 0;
+                return 0;
             }
 
             int read(uint8_t* buffer, uint32_t maximum_length, uint32_t required_length) override
@@ -224,7 +326,23 @@ namespace ALBUM_ART
         //   http  -> stream-decode, only ~4 KB transient decoder workspace
         //   https -> download into a reserved staging buffer, close the
         //            TLS client (13+ KB dynamic RX buffers), then decode
-        constexpr size_t HTTPS_STAGE_BYTES = 16 * 1024;
+
+        /* The HTTPS staging buffer. Reserved once and kept: the runtime heap
+           fragments down to a few KB inside the poll loop, which is why a
+           lazily attempted malloc logged "no https staging buffer" and every
+           cover failed (2026-10-22). reserve() is called at boot while the
+           heap is still one contiguous block. */
+        inline uint8_t* staging(size_t* capacity)
+        {
+            /* Link-time storage (.bss), NOT heap: reserving 32 KB on the heap
+               shrank the contiguous block enough that `new AppSonos` (whose
+               GUI alone carries a 12.9 KB restore buffer) threw bad_alloc and
+               aborted from the launcher (2026-10-22). A static array is
+               contiguous by construction and never fragments. */
+            static uint8_t stage[HTTPS_STAGE_BYTES];
+            *capacity = sizeof(stage);
+            return stage;
+        }
 
         struct FetchDrawJob
         {
@@ -236,29 +354,71 @@ namespace ALBUM_ART
             bool ok;
         };
 
-        inline void fetch_draw_task(void* raw)
+        /* One fetch+decode attempt. Returns true only when the artwork was
+           decoded onto the canvas. */
+        inline bool fetch_draw_once(FetchDrawJob* job)
         {
-            FetchDrawJob* job = static_cast<FetchDrawJob*>(raw);
-            job->ok = false;
+            bool ok = false;
             {
                 Stream stream;
                 if (!stream.begin(job->base_url, job->token, *job->picture_path))
                 {
-                    xTaskNotifyGive(job->caller);
-                    vTaskDelete(nullptr);
-                    return;
+                    return false;
                 }
 
                 if (!stream.is_tls())
                 {
-                    // Plain HTTP (LAN HA art, rewritten QQ covers): stream
-                    // the JPEG straight into the decoder. No TLS live-set
-                    // and no staging buffer - only the ~4 KB decoder
-                    // workspace is transient, which even a fragmented heap
-                    // can provide.
-                    job->ok = job->gfx->drawJpg(&stream, 0, 0, 240, 240, 0, 0,
-                                                -1.0f, -1.0f);
-                    if (!job->ok)
+                    // Plain HTTP. Small CDN renditions (~9 KB) are buffered in
+                    // the boot-reserved staging buffer and decoded from memory:
+                    // a single short read on a slow link used to abort the
+                    // streaming decode, leaving a cover that never appeared.
+                    // Only payloads that do not fit (the ~200 KB LAN proxy
+                    // original) are still streamed into the decoder.
+                    size_t stage_size = 0;
+                    uint8_t* stage = staging(&stage_size);
+                    const int64_t content_length = stream.content_length();
+                    bool buffered = false;
+                    const bool known_fits = content_length > 0 &&
+                        static_cast<size_t>(content_length) <= stage_size;
+                    // Chunked responses (no Content-Length) are buffered too:
+                    // reading to EOF is as cheap and avoids the streaming
+                    // decode that failed on the first attempt of every track.
+                    if (stage != nullptr && (known_fits || content_length <= 0))
+                    {
+                        const int limit = known_fits
+                            ? static_cast<int>(content_length)
+                            : static_cast<int>(stage_size);
+                        int total = 0;
+                        while (total < limit)
+                        {
+                            const int got = stream.read(stage + total,
+                                                        static_cast<uint32_t>(limit - total));
+                            if (got <= 0)
+                            {
+                                break;
+                            }
+                            total += got;
+                        }
+                        stream.close();
+                        buffered = true;
+                        const bool complete = known_fits ? total == limit
+                                                         : total > 0 && total < limit;
+                        if (complete)
+                        {
+                            ok = job->gfx->drawJpg(stage, total, 0, 0, 240, 240, 0, 0,
+                                                   -1.0f, -1.0f);
+                        }
+                        else
+                        {
+                            ESP_LOGW("album_art", "short http cover: %d bytes", total);
+                        }
+                    }
+                    if (!buffered)
+                    {
+                        ok = job->gfx->drawJpg(&stream, 0, 0, 240, 240, 0, 0,
+                                               -1.0f, -1.0f);
+                    }
+                    if (!ok)
                     {
                         ESP_LOGW("album_art", "streaming decode failed");
                     }
@@ -267,26 +427,10 @@ namespace ALBUM_ART
                 {
                     // HTTPS: the TLS live-set (13+ KB dynamic RX buffers,
                     // measured 2026-10-17) must not coexist with the JPEG
-                    // decoder. Download fully into a lazily reserved staging
+                    // decoder. Download fully into the boot-reserved staging
                     // buffer, close the client, then decode from memory.
-                    // The buffer is allocated once and kept: the fragmented
-                    // runtime heap usually cannot satisfy it later.
-                    static uint8_t* stage = nullptr;
-                    static size_t stage_size = 0;
-                    if (stage == nullptr)
-                    {
-                        size_t want = HTTPS_STAGE_BYTES;
-                        while (want >= 8 * 1024)
-                        {
-                            stage = static_cast<uint8_t*>(malloc(want));
-                            if (stage != nullptr)
-                            {
-                                stage_size = want;
-                                break;
-                            }
-                            want /= 2;
-                        }
-                    }
+                    size_t stage_size = 0;
+                    uint8_t* stage = detail::staging(&stage_size);
                     const int64_t content_length = stream.content_length();
                     if (stage == nullptr)
                     {
@@ -317,11 +461,11 @@ namespace ALBUM_ART
                         stream.close();
                         if (total > 0)
                         {
-                            job->ok = job->gfx->drawJpg(stage, total,
-                                                        0, 0, 240, 240, 0, 0,
-                                                        -1.0f, -1.0f);
+                            ok = job->gfx->drawJpg(stage, total,
+                                                   0, 0, 240, 240, 0, 0,
+                                                   -1.0f, -1.0f);
                         }
-                        if (!job->ok)
+                        if (!ok)
                         {
                             ESP_LOGW("album_art", "https decode failed: total=%d",
                                      total);
@@ -329,6 +473,34 @@ namespace ALBUM_ART
                     }
                 }
             }
+            return ok;
+        }
+
+        inline void fetch_draw_task(void* raw)
+        {
+            FetchDrawJob* job = static_cast<FetchDrawJob*>(raw);
+            job->ok = false;
+
+            // The first HTTPS attempt after entering a player or changing
+            // track often dies with status -1: the TLS client cannot get its
+            // RX buffer on the freshly fragmented heap. That failure path
+            // closes the connection and releases it, so an immediate second
+            // attempt succeeds (verified 2026-10-22: attempt 1 -> -1 at
+            // t+0.5s, attempt 2 -> "album art rendered" at t+3s). Retrying
+            // inside the task turns that 3 s blank into ~150 ms.
+            for (int attempt = 0; attempt < 2 && !job->ok; ++attempt)
+            {
+                if (attempt > 0)
+                {
+                    vTaskDelay(pdMS_TO_TICKS(150));
+                }
+                job->ok = fetch_draw_once(job);
+            }
+            if (!job->ok)
+            {
+                ESP_LOGW("album_art", "artwork unavailable after retry");
+            }
+
             xTaskNotifyGive(job->caller);
             vTaskDelete(nullptr);
         }
@@ -342,6 +514,21 @@ namespace ALBUM_ART
      * (or failed), so the canvas is never touched concurrently. If the
      * core-1 task cannot be spawned the call simply returns false.
      */
+    /**
+     * @brief Reserve the HTTPS cover staging buffer while the heap is still
+     * contiguous. Call once at boot (before WiFi/services fragment it).
+     *
+     * @return bytes reserved, 0 if even the smallest block failed.
+     */
+    inline size_t reserve_staging()
+    {
+        // Storage is static now; this only reports it (kept so the boot log
+        // and existing callers stay meaningful).
+        size_t capacity = 0;
+        detail::staging(&capacity);
+        return capacity;
+    }
+
     inline bool draw_via_app_cpu(lgfx::LGFXBase* gfx, const char* base_url,
                                  const char* token, const std::string& picture_path)
     {

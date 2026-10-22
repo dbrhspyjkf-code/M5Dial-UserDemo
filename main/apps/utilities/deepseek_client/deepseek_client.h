@@ -1,10 +1,14 @@
 /**
  * @file deepseek_client.h
- * @brief One-shot HTTPS client for the DeepSeek account balance, hit
- * directly at api.deepseek.com (the upstream flag is_available is kept
- * so the UI can show an arrears state instead of a fake network error).
- * No persistent connection - called once per app open, not continuously
- * polled, same reasoning as STOCK_CLIENT/GLM_CLIENT.
+ * @brief One-shot HTTP client for the DeepSeek account balance, read
+ * from the LAN cache on the orangepi box
+ * (GET {base_url}/api/deepseek/balance, served by hermes-mcp-xiaozhi).
+ *
+ * Plain HTTP on the local network, no bearer key on-device: the server
+ * holds the DeepSeek key and refreshes it. The upstream flag
+ * is_available is still carried through when the server reports it, so
+ * the UI can show an arrears state instead of a fake network error.
+ * Called once per app open, not continuously polled.
  */
 #pragma once
 #include <string>
@@ -22,9 +26,9 @@ namespace DEEPSEEK_CLIENT
     };
 
     /**
-     * @brief GET https://api.deepseek.com/user/balance with a bearer
-     * key. Returns ok=false on transport/parse failure only; an
-     * unavailable account still carries its balance numbers.
+     * @brief GET {base_url}/api/deepseek/balance. Returns ok=false on
+     * transport/parse failure or when the server itself reports
+     * ok=false (no cached data yet).
      */
-    BalanceInfo get_balance(const char* api_key);
+    BalanceInfo get_balance(const char* base_url);
 }

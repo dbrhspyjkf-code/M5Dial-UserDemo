@@ -1,12 +1,12 @@
 /**
  * @file app_wifi_scan.h
  * @brief Read-only dual viewer for the GLM Coding Plan quota and the
- * DeepSeek API balance, each fetched once per app open straight from
- * the vendors over HTTPS (keys live in the gitignored
- * deepseek_config.h). No writes to any server - this app is
- * display-only. Turn the dial or swipe left/right to flip between the
- * GLM and DeepSeek pages; the encoder button quits, same convention as
- * every other app.
+ * DeepSeek API balance, each fetched once per app open. Both read the
+ * LAN cache on the orangepi box (deepseek_config.h: QUOTA_API_BASE_URL);
+ * GLM falls back to a direct bigmodel call when the cache is empty. No
+ * writes to any server - this app is display-only. Turn the dial or
+ * swipe left/right to flip between the GLM and DeepSeek pages; the
+ * encoder button quits, same convention as every other app.
  */
 #pragma once
 #include "../app.h"

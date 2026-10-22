@@ -28,16 +28,27 @@ namespace HA_CLIENT
     struct MediaPlayerState
     {
         bool ok = false;
+        /* HTTP status of the state read, so callers can tell a missing
+           entity (404, config drift) apart from HA being unreachable. */
+        int http_status = 0;
         std::string state;   // e.g. "playing", "paused", "idle"
         std::string title;
         std::string artist;      // track performer
         std::string album_artist; // album performer; MA may populate this when track artist is absent
         std::string album;
-        std::string entity_picture;            // authenticated HA media proxy path
+        std::string entity_picture;            // may be an absolute CDN URL
+        std::string entity_picture_local;      // HA's own media proxy (LAN, http)
         std::string media_position_updated_at; // HA ISO-8601 timestamp
         float media_position = 0.0f;           // seconds
         float media_duration = 0.0f;           // seconds
         float volume = 0.0f;                   // 0.0 - 1.0
+        bool muted = false;                    // is_volume_muted
+        /* MA exposes the active input here: "music_assistant", "tv",
+           "airplay", ... A "tv" value means the Arc was taken over by its
+           HDMI input - HA still reports state "playing" and
+           media_title "TV Audio", which must not be shown as a track. */
+        std::string app_id;
+        std::string source;                    // human readable, e.g. "TV"
     };
 
     /**
@@ -47,7 +58,10 @@ namespace HA_CLIENT
 
     // MA's queue response can contain complete provider metadata. Keep only
     // the text and URI needed by the M5Dial, never the full response or art.
-    constexpr size_t MUSIC_ASSISTANT_QUEUE_MAX_ITEMS = 16;
+    // Every item costs ~5.7 KB on the wire (full media_item payload), and the
+    // dial only shows five rows, so 10 keeps the fetch at ~57 KB instead of
+    // ~92 KB - the difference between a 2 s and a 5 s queue open.
+    constexpr size_t MUSIC_ASSISTANT_QUEUE_MAX_ITEMS = 10;
     constexpr size_t MUSIC_ASSISTANT_QUEUE_TITLE_BYTES = 96;
     constexpr size_t MUSIC_ASSISTANT_QUEUE_ARTIST_BYTES = 64;
     constexpr size_t MUSIC_ASSISTANT_QUEUE_URI_BYTES = 192;
@@ -97,6 +111,16 @@ namespace HA_CLIENT
      * item count. Full item text is NOT included (HA returns current/next
      * only); call get_music_assistant_queue_items afterwards.
      */
+    /**
+     * @brief Reserve the queue-header response buffer while the heap is still
+     * contiguous. Call once at boot: the 8 KB malloc inside the app fails on
+     * the fragmented heap ("insufficient memory for response"), which showed
+     * up as MA QUEUE UNAVAILABLE.
+     *
+     * @return bytes reserved, 0 on failure.
+     */
+    size_t reserve_queue_buffer();
+
     bool get_music_assistant_queue(const char* base_url, const char* token,
                                    const char* entity_id, MusicAssistantQueueResult& result);
 
@@ -142,6 +166,23 @@ namespace HA_CLIENT
      */
     bool set_volume(const char* base_url, const char* token,
                      const char* entity_id, float volume);
+
+    /**
+     * @brief media_player.volume_mute
+     *
+     * A muted speaker accepts volume_level but stays silent, so anything that
+     * raises volume from the dial must clear the mute as well.
+     */
+    bool set_mute(const char* base_url, const char* token,
+                  const char* entity_id, bool muted);
+
+    /**
+     * @brief media_player.select_source
+     *
+     * Used to take a speaker back from an HDMI/外部 input to the MA queue.
+     */
+    bool select_source(const char* base_url, const char* token,
+                       const char* entity_id, const char* source);
 
     struct LightState
     {

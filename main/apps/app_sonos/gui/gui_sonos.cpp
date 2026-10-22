@@ -138,8 +138,31 @@ namespace
         canvas->drawCenterString(display_artist.c_str(), SCREEN_CENTER, ARTIST_Y);
     }
 
+    /* The bottom line is shared: the active page's name by default, the volume
+       percentage while the user is adjusting it, and MUTED while the speaker
+       is silenced. Keeping the page indicator here (instead of a header band)
+       leaves the cover art untouched - a band across the top cut through the
+       artwork's own title text. */
+    constexpr int STATUS_PAGE = 0;
+    constexpr int STATUS_VOLUME = 1;
+    constexpr int STATUS_MUTED = 2;
+    constexpr int STATUS_EXTERNAL_INPUT = 3;
+
+    int status_kind(bool show_volume, bool muted, bool external_input)
+    {
+        if (show_volume)
+        {
+            return STATUS_VOLUME;
+        }
+        // An HDMI/外部 input explains both "no sound" and "controls do
+        // nothing", so it outranks the page name and the mute flag.
+        return external_input ? STATUS_EXTERNAL_INPUT : (muted ? STATUS_MUTED : STATUS_PAGE);
+    }
+
     void draw_dynamic_overlays(lgfx::v1::LGFXBase* canvas, int volume_percent,
-                               bool is_playing, bool show_controls, bool show_volume)
+                               bool is_playing, bool show_controls, bool show_volume,
+                               const std::string& page_label, bool draw_status, bool muted,
+                               bool external_input)
     {
         if (show_controls)
         {
@@ -157,6 +180,33 @@ namespace
             snprintf(volume, sizeof(volume), "VOL %d%%", volume_percent);
             canvas->drawCenterString(volume, SCREEN_CENTER, VOLUME_Y);
         }
+        else if (draw_status)
+        {
+            canvas->setFont(GUI_FONT_CN_SMALL);
+            canvas->setTextSize(1.0f);
+            if (external_input)
+            {
+                // HA keeps reporting "playing"/"TV Audio" while the TV owns
+                // the amp; say what the input really is instead.
+                canvas->setTextColor(TFT_RED);
+                canvas->drawCenterString("TV INPUT", SCREEN_CENTER, VOLUME_Y);
+            }
+            else if (muted)
+            {
+                // A muted speaker accepts volume changes and stays silent;
+                // without this the app looks broken ("volume does nothing").
+                canvas->setTextColor(TFT_RED);
+                canvas->drawCenterString("MUTED", SCREEN_CENTER, VOLUME_Y);
+            }
+            else if (!page_label.empty())
+            {
+                // Dimmer than the title: a status line, not track metadata.
+                canvas->setTextColor(0xBDF7);
+                canvas->drawCenterString(
+                    compact_label(canvas, page_label, VOLUME_REGION_WIDTH).c_str(),
+                    SCREEN_CENTER, VOLUME_Y);
+            }
+        }
     }
 }
 
@@ -173,6 +223,18 @@ void GUI_Sonos::init()
     _queue_strip.setColorDepth(16);
     _queue_strip.setBuffer(_restore_buffer.data(), 240, QUEUE_STRIP_HEIGHT);
     _queue_strip_ready = _queue_strip.getBuffer() != nullptr;
+}
+
+void GUI_Sonos::setTabs(const std::string& left, const std::string& right, int activeIndex)
+{
+    _tab_left = left;
+    _tab_right = right;
+    _active_tab = activeIndex == 1 ? 1 : 0;
+}
+
+const std::string& GUI_Sonos::_activePageLabel() const
+{
+    return _active_tab == 1 ? _tab_right : _tab_left;
 }
 
 void GUI_Sonos::renderStatus(const std::string& line1, const std::string& line2)
@@ -423,27 +485,33 @@ void GUI_Sonos::renderPlayingWithOverlay(const std::string& title, const std::st
                                          bool hasAlbumArt, bool isPlaying, int volumePercent,
                                          float positionSeconds, float durationSeconds,
                                          bool showControls, bool showVolume,
-                                         int titleMarqueeOffset)
+                                         int titleMarqueeOffset, bool muted,
+                                         bool externalInput)
 {
     renderPlaying(title, artist, hasAlbumArt, isPlaying, volumePercent);
     _canvas->pushSprite(0, 0);
     auto* display = _canvas->getParent();
     draw_metadata(display, title, artist, titleMarqueeOffset);
     _drawProgressRing(display, positionSeconds, durationSeconds, true);
-    draw_dynamic_overlays(display, volumePercent, isPlaying, showControls, showVolume);
+    draw_dynamic_overlays(display, volumePercent, isPlaying, showControls, showVolume,
+                          _activePageLabel(), true, muted, externalInput);
     _controls_were_drawn = showControls;
-    _volume_was_drawn = showVolume;
     _last_button_is_playing = isPlaying;
     _last_volume_percent = volumePercent;
+    _last_status_kind = status_kind(showVolume, muted, externalInput);
 }
 
 void GUI_Sonos::renderBottomOverlay(int volumePercent, bool isPlaying,
                                     float positionSeconds, float durationSeconds,
-                                    bool showControls, bool showVolume)
+                                    bool showControls, bool showVolume, bool muted,
+                                    bool externalInput)
 {
+    const int kind = status_kind(showVolume, muted, externalInput);
     const bool refresh_controls = showControls != _controls_were_drawn ||
                                   (showControls && isPlaying != _last_button_is_playing);
-    const bool refresh_volume = showVolume != _volume_was_drawn ||
+    // The status line also has to repaint when the mute state flips on its own
+    // (e.g. muted from the Music Assistant UI), not just on volume ticks.
+    const bool refresh_status = kind != _last_status_kind ||
                                 (showVolume && volumePercent != _last_volume_percent);
     if (refresh_controls)
     {
@@ -453,7 +521,7 @@ void GUI_Sonos::renderBottomOverlay(int volumePercent, bool isPlaying,
                                  BUTTON_REGION_SIZE, BUTTON_REGION_SIZE);
         }
     }
-    if (refresh_volume)
+    if (refresh_status)
     {
         _restoreCanvasRegion(VOLUME_REGION_X, VOLUME_REGION_Y,
                              VOLUME_REGION_WIDTH, VOLUME_REGION_HEIGHT);
@@ -461,15 +529,18 @@ void GUI_Sonos::renderBottomOverlay(int volumePercent, bool isPlaying,
 
     auto* display = _canvas->getParent();
     _drawProgressRing(display, positionSeconds, durationSeconds, false);
-    if (refresh_controls || refresh_volume)
+    if (refresh_controls || refresh_status)
     {
+        // The status region was just restored to the cover, so whatever
+        // belongs there now has to be painted back.
         draw_dynamic_overlays(display, volumePercent, isPlaying,
-                              showControls && refresh_controls, showVolume && refresh_volume);
+                              showControls && refresh_controls, showVolume && refresh_status,
+                              _activePageLabel(), refresh_status, muted, externalInput);
     }
     _controls_were_drawn = showControls;
-    _volume_was_drawn = showVolume;
     _last_button_is_playing = isPlaying;
     _last_volume_percent = volumePercent;
+    _last_status_kind = kind;
 }
 
 bool GUI_Sonos::titleNeedsMarquee(const std::string& title)

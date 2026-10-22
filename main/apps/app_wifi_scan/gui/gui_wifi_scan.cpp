@@ -153,12 +153,17 @@ void GUI_WiFi_Scan::renderGlmPage(const GLM_CLIENT::QuotaInfo& quota)
 
     _draw_bar(BAR_X, BAR_Y, BAR_W, BAR_H, primary->remaining_pct);
 
-    /* Credits remaining / total */
-    char credits_buf[24];
-    snprintf(credits_buf, sizeof(credits_buf), "%d / %d",
-             primary->remaining, primary->total);
-    _canvas->setTextSize(2);
-    _canvas->drawCenterString(credits_buf, _canvas_half_width, 156);
+    /* Credits remaining / total. The LAN cache carries only the 5h
+       percentage, so when the total is unknown skip the line instead of
+       printing a misleading "0 / 0". */
+    if (primary->total > 0)
+    {
+        char credits_buf[24];
+        snprintf(credits_buf, sizeof(credits_buf), "%d / %d",
+                 primary->remaining, primary->total);
+        _canvas->setTextSize(2);
+        _canvas->drawCenterString(credits_buf, _canvas_half_width, 156);
+    }
 
     /* 5h reset countdown */
     _canvas->setFont(GUI_FONT_CN_SMALL);
@@ -172,16 +177,32 @@ void GUI_WiFi_Scan::renderGlmPage(const GLM_CLIENT::QuotaInfo& quota)
         _canvas->drawCenterString(reset_buf, _canvas_half_width, 178);
     }
 
-    /* Weekly summary */
+    /* Weekly summary. When the week is the bucket that ran out, the 5h
+       block above can still read 100% (the bucket is simply untouched),
+       so spell the state out instead of printing "周剩余 0%". */
     if (secondary != nullptr)
     {
         const std::string week_rel = _fmt_in(secondary->reset_epoch_ms);
-        char week_buf[48];
-        if (week_rel.empty())
-            snprintf(week_buf, sizeof(week_buf), "周剩余 %d%%", secondary->remaining_pct);
+        char week_buf[56];
+        if (secondary->remaining_pct <= 0)
+        {
+            if (week_rel.empty())
+                snprintf(week_buf, sizeof(week_buf), "周额度已用完");
+            else
+                snprintf(week_buf, sizeof(week_buf), "周额度已用完 %s",
+                         week_rel.c_str());
+            _canvas->setTextColor(TFT_RED);
+        }
+        else if (week_rel.empty())
+        {
+            snprintf(week_buf, sizeof(week_buf), "周剩余 %d%%",
+                     secondary->remaining_pct);
+        }
         else
+        {
             snprintf(week_buf, sizeof(week_buf), "周剩余 %d%% %s",
                      secondary->remaining_pct, week_rel.c_str());
+        }
         _canvas->drawCenterString(week_buf, _canvas_half_width, 196);
     }
 

@@ -1130,10 +1130,8 @@ void Launcher::_app_open_callback(uint8_t selectedNum)
             app_ptr = new MOONCAKE::USER_APP::AppTimer;
             break;
         case 9:
+            // One entry for both speakers: the app's dial flips Sonos/HomePod.
             app_ptr = new MOONCAKE::USER_APP::AppSonos;
-            break;
-        case 10:
-            app_ptr = new MOONCAKE::USER_APP::AppHomePod;
             break;
         default:
             break;
@@ -1184,7 +1182,10 @@ void Launcher::_simple_app_manager(MOONCAKE::APP_BASE* app, bool suppress_idle_s
     app->onCreate();
     while (1)
     {
-        if (suppress_idle_screen || !IDLE_SCREEN::tick(_data.hal))
+        /* Apps never dim: only the home screen and the screensaver lower
+           the backlight after 2 idle minutes. Activity is still recorded so
+           the timer restarts when the app closes. */
+        if (suppress_idle_screen || !IDLE_SCREEN::tick(_data.hal, false))
         {
             app->onRunning();
         }
@@ -1427,7 +1428,9 @@ void Launcher::_data_worker_task(void* arg)
            在 LED 侧本地实时推算, 不依赖轮询密度). 失败保持旧数据. */
         if (force || now - data.glm_last_poll_ms > 300000)
         {
-            auto q = GLM_CLIENT::get_quota(GLM_API_KEY);
+            /* LAN cache first (milliseconds), direct bigmodel as fallback - 
+               same data source as the WiFi_Scan quota page. */
+            auto q = GLM_CLIENT::get_quota(QUOTA_API_BASE_URL, GLM_API_KEY);
             if (q.ok && (q.win5h.present || q.weekly.present))
             {
                 const auto& w = q.win5h.present ? q.win5h : q.weekly;

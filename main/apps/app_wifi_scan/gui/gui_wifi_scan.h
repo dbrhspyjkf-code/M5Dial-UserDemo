@@ -28,8 +28,10 @@ class GUI_WiFi_Scan : public GUI_Base
 
         /**
          * @brief Render the GLM Coding Plan quota page: 5h window
-         * percent + progress bar + credits + reset countdown + weekly
-         * window summary.
+         * percent + progress bar + reset countdown, plus the credits and
+         * weekly summary whenever the data source provides them (the LAN
+         * cache only carries the 5h percentage, the direct vendor call
+         * carries everything).
          */
         void renderGlmPage(const GLM_CLIENT::QuotaInfo& quota);
 

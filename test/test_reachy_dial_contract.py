@@ -30,7 +30,24 @@ class ReachyDialContractTests(unittest.TestCase):
         self.assertIn("_simple_app_manager(app_ptr, selectedNum == 6)", launcher)
         manager = launcher.split("void Launcher::_simple_app_manager", 1)[1]
         self.assertIn("suppress_idle_screen", manager)
-        self.assertIn("if (suppress_idle_screen || !IDLE_SCREEN::tick(_data.hal))", manager)
+        self.assertIn("if (suppress_idle_screen || !IDLE_SCREEN::tick(_data.hal, false))", manager)
+
+    def test_idle_dim_only_on_home_and_screensaver(self):
+        idle_h = (ROOT / "main/apps/utilities/idle_screen/idle_screen.h").read_text()
+        idle = (ROOT / "main/apps/utilities/idle_screen/idle_screen.cpp").read_text()
+        launcher = (ROOT / "main/apps/launcher/launcher.cpp").read_text()
+        main_cpp = (ROOT / "main/main.cpp").read_text()
+
+        # The 2-minute dim belongs to the home screen and the screensaver.
+        # While an app is open (Sonos, timer, wifi scan, ...) brightness must
+        # not change; activity is still tracked so the timer restarts after
+        # the app closes (2026-10-22).
+        self.assertIn("bool tick(HAL::HAL* hal, bool allow_dim = true);", idle_h)
+        self.assertIn("IDLE_SCREEN::tick(_data.hal, false)", launcher)
+        self.assertIn("IDLE_SCREEN::tick(&hal)", main_cpp)
+        self.assertIn("allow_dim && s_state == ScreenState::ON && idle_ms > DIM_IDLE_MS", idle)
+        # A leftover DIM state is lifted when an app takes over the screen.
+        self.assertIn("!allow_dim && s_state == ScreenState::DIM", idle)
 
     def test_reachy_page_layout_keeps_ai_text_clear_of_bottom(self):
         gui = (ROOT / "main/apps/app_reachy/gui/gui_reachy.cpp").read_text()
@@ -236,7 +253,7 @@ class ReachyDialContractTests(unittest.TestCase):
         self.assertIn("SONOS_MA_API_TOKEN", config)
         self.assertIn("SONOS_MA_ENTITY_ID", app)
         self.assertIn("_control_entity_id", app)
-        self.assertIn("ma_source_active", app_h)
+        self.assertIn("alt_source_active", app_h)
         self.assertIn("SONOS_MA_API_URL", app)
         self.assertIn("SONOS_MA_API_TOKEN", app)
         self.assertIn("SET MA TOKEN", app)
@@ -272,151 +289,194 @@ class ReachyDialContractTests(unittest.TestCase):
         self.assertNotIn("= SONOS::Data_t{}", app)
         self.assertNotIn("MusicAssistantQueueResult{}", app)
 
-    def test_homepod_app_reads_media_state_and_debounces_volume_updates(self):
-        app_h = (ROOT / "main/apps/app_homepod/app_homepod.h").read_text()
-        app = (ROOT / "main/apps/app_homepod/app_homepod.cpp").read_text()
-        gui_h = (ROOT / "main/apps/app_homepod/gui/gui_homepod.h").read_text()
-        gui = (ROOT / "main/apps/app_homepod/gui/gui_homepod.cpp").read_text()
-        config = (ROOT / "main/apps/app_homepod/homepod_config.example.h").read_text()
+    def test_sonos_survives_idle_and_always_lets_the_user_quit(self):
+        app = (ROOT / "main/apps/app_sonos/app_sonos.cpp").read_text()
+        client_h = (ROOT / "main/apps/utilities/ha_client/ha_client.h").read_text()
+
+        # "Nothing playing" is a normal state, not an outage. The old fallback
+        # only accepted playing/paused, so an idle speaker fell through to
+        # "HOME ASSISTANT OFFLINE" after three polls (2026-10-22).
+        self.assertIn("is_playback_state", app)
+        self.assertIn("is_offline_state", app)
+        self.assertNotIn('(media.state != "playing" && media.state != "paused")', app)
+        self.assertIn("SPEAKER OFFLINE", app)
+        # A stale entity id is a config problem, not an unreachable server.
+        self.assertIn("ENTITY NOT FOUND", app)
+        self.assertIn("http_status", client_h)
+        # The error screen heals by itself instead of waiting for a tap.
+        self.assertIn("const bool recovering", app)
+        self.assertIn("STATUS_EXIT_TOP_Y", app)
+
+        # The encoder button must quit from every state - gating it on
+        # State::POLLING trapped the user inside the app when HA failed.
+        button = app.split("bool AppSonos::_handle_encoder_button()", 1)[1].split("\n}", 1)[0]
+        self.assertIn("destroyApp()", button)
+        self.assertNotIn("_data.state != State::POLLING", button)
+        self.assertIn("_data.state == State::POLLING && _data.view == View::QUEUE", button)
+
+    def test_merged_player_app_flips_between_sonos_and_homepod_pages(self):
+        app_h = (ROOT / "main/apps/app_sonos/app_sonos.h").read_text()
+        app = (ROOT / "main/apps/app_sonos/app_sonos.cpp").read_text()
+        gui_h = (ROOT / "main/apps/app_sonos/gui/gui_sonos.h").read_text()
+        gui = (ROOT / "main/apps/app_sonos/gui/gui_sonos.cpp").read_text()
+        config = (ROOT / "main/apps/app_sonos/sonos_config.example.h").read_text()
         launcher = (ROOT / "main/apps/launcher/launcher.cpp").read_text()
         launcher_h = (ROOT / "main/apps/launcher/launcher.h").read_text()
         render = (ROOT / "main/apps/launcher/launcher_render_callback.hpp").read_text()
-        ignored = (ROOT / ".gitignore").read_text()
 
-        self.assertIn("HOMEPOD_ENTITY_ID", config)
-        self.assertIn("HOMEPOD_DIRECT_ENTITY_ID", config)
-        self.assertIn("HOMEPOD_DIRECT_ENTITY_ID", app)
-        self.assertIn("_control_entity_id", app)
-        self.assertIn("direct_source_active", app_h)
-        self.assertIn("homepod_config.h", ignored)
-        self.assertIn("CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN=16384", (ROOT / "sdkconfig.defaults").read_text())
-        self.assertIn("CONFIG_MBEDTLS_DYNAMIC_BUFFER=y", (ROOT / "sdkconfig.defaults").read_text())
-        self.assertIn("CONFIG_MBEDTLS_DYNAMIC_FREE_CONFIG_DATA=y", (ROOT / "sdkconfig.defaults").read_text())
+        # The standalone HomePod app is gone: one launcher entry drives both
+        # speakers, and the HomePod page is a dial page of the Sonos app
+        # (same model as the ai-passport player's Sonos/HomePod tabs).
+        self.assertFalse((ROOT / "main/apps/app_homepod").exists())
+        self.assertNotIn("app_homepod", launcher_h)
+        self.assertNotIn("AppHomePod", launcher)
+        self.assertIn("ICON_NUM                    10", render)
+        self.assertNotIn("image_data_icon_homepod", render)
+
+        # Two speaker pages with their own entity ids, label, and queue flag.
+        self.assertIn("enum class Page { SONOS = 0, HOMEPOD = 1 }", app_h)
+        self.assertIn("PAGE_COUNT", app_h)
+        self.assertIn("struct PageCfg", app_h)
+        self.assertIn("PAGE_CFGS", app)
+        self.assertIn("SONOS_POD_ENTITY_ID", config)
+        self.assertIn("SONOS_POD_ENTITY_ID", app)
+        self.assertIn('"HOMEPOD"', app)
+        # Page switching is the encoder button's DOUBLE click; the dial stays
+        # on volume, so neither gesture competes for the same hardware.
+        self.assertIn("_switch_page", app_h)
+        self.assertIn("DOUBLE_CLICK_MS", app)
+        button = app.split("bool AppSonos::_handle_encoder_button()", 1)[1].split("\n}", 1)[0]
+        self.assertIn("DOUBLE_CLICK_MS", button)
+        self.assertIn("_switch_page", button)
+        self.assertIn("double_click", button)
+        encoder = app.split("void AppSonos::_handle_encoder()", 1)[1].split("\n}", 1)[0]
+        self.assertIn("VOLUME_STEP", encoder)
+        self.assertNotIn("_switch_page", encoder)
+        # Vertical swipe volume stays as a coarse alternative to the dial.
+        self.assertIn("vertical_swipe", app)
+        self.assertIn("VOLUME_STEP", app)
+
+        # Only a speaker MA can actually drive gets a queue browser. The
+        # HomePod is AirPlay-2-only and MA's RAOP output never reaches it
+        # (verified 2026-10-22), so its page must not offer a list that plays
+        # silence - the swipe reports "NO MA QUEUE HERE" instead.
+        self.assertIn("has_queue", app_h)
+        self.assertIn("!_page().has_queue", app)
+        self.assertIn("NO MA QUEUE HERE", app)
+        hompod_cfg = app.split('"HOMEPOD"', 1)[1].split("}", 1)[0]
+        self.assertIn("false", hompod_cfg)
+
+        # The active page name shares the bottom status line with the volume
+        # percentage. It must never be a band across the cover: a header band
+        # cut through the artwork's own title text (2026-10-22).
+        self.assertIn("setTabs", gui_h)
+        self.assertIn("_activePageLabel", gui_h)
+        self.assertIn("page_label", gui)
+        self.assertIn("_active_tab", gui_h)
+        self.assertNotIn("_drawTabs", gui)
+        self.assertNotIn("BAND_HEIGHT", gui)
+
+        # A muted speaker swallows volume changes: raising volume must also
+        # clear the mute, and the mute state must be visible on screen.
+        client_cpp = (ROOT / "main/apps/utilities/ha_client/ha_client.cpp").read_text()
+        self.assertIn("set_mute", client_h := (ROOT / "main/apps/utilities/ha_client/ha_client.h").read_text())
+        self.assertIn("muted", client_h)
+        self.assertIn("is_volume_muted", client_cpp)
+        self.assertIn("media_player/volume_mute", client_cpp)
+        push = app.split("bool AppSonos::_push_volume()", 1)[1].split("\n}", 1)[0]
+        self.assertIn("HA_CLIENT::set_mute", push)
+        self.assertIn("volume_up_intent", push)
+        self.assertIn("volume_up_intent", app_h)
+        self.assertIn("MUTED", gui)
+        self.assertIn("status_kind", gui)
+
+        # The Arc can be stolen by its HDMI input: HA then keeps reporting
+        # "playing" with media_title "TV Audio", and every control returns
+        # HTTP 500. That state must be labelled, not rendered as a track, and
+        # a control tap must take the queue back (2026-10-22).
+        self.assertIn("app_id", client_cpp)
+        self.assertIn("select_source", client_h)
+        self.assertIn("media_player/select_source", client_cpp)
+        self.assertIn("external_input", app_h)
+        self.assertIn("_reclaim_queue", app_h)
+        # Reclaiming must also drop the mute the TV handed down, otherwise the
+        # queue resumes silently (verified on the Arc: playing + muted 1).
+        reclaim = app.split("bool AppSonos::_reclaim_queue()", 1)[1].split("\n}", 1)[0]
+        self.assertIn("HA_CLIENT::set_mute", reclaim)
+        self.assertIn("media_play", reclaim)
+        self.assertIn('"Music Assistant Queue"', app)
+        self.assertIn("TV INPUT", gui)
+        # A failed control call must not blank the app into the error screen.
+        self.assertNotIn("PLAYBACK UPDATE FAILED", app)
+
+        # HomePod-only behaviours carried into the merged app.
+        self.assertIn("is_airplay_source_label", app)
+        self.assertIn("performer_from(media)", app)
+        # Metadata must be painted before the cover download/decode, otherwise
+        # every track change looks laggy (2026-10-22).
+        poll = app.split("void AppSonos::_handle_poll()", 1)[1].split("\n}", 1)[0]
+        self.assertLess(poll.index("_render();"), poll.index("_refresh_album_art_snapshot"))
+        self.assertIn("media.album_artist", app)
         self.assertIn("HA_CLIENT::get_state", app)
         self.assertIn("HA_CLIENT::set_volume", app)
-        self.assertIn("your_music_assistant_player", config)
-        self.assertNotIn('"homeassistant", "update_entity"', app)
-        self.assertIn("POLL_MS = 3000", app)
+        self.assertIn("POLL_MS = 2000", app)
         self.assertIn("VOLUME_DEBOUNCE_MS = 400", app)
-        self.assertIn("VOLUME_STEP = 0.05f", app)
-        self.assertIn("HOME ASSISTANT OFFLINE", app)
         self.assertIn("VOLUME UPDATE FAILED", app)
-        self.assertIn("renderPlaying", gui_h)
-        self.assertIn("media_album_artist", (ROOT / "main/apps/utilities/ha_client/ha_client.cpp").read_text())
-        self.assertIn("is_airplay_source_label", app)
-        self.assertIn("media.album_artist", app)
-        self.assertIn("performer_from(media)", app)
-        self.assertNotIn("HOMEPOD_RECEIVER_METADATA_ENTITY_ID", app)
-        self.assertNotIn('artist.empty() ? "AirPlay via Home Assistant"', gui)
-        self.assertIn("setTextSize(1.0f)", gui)
-        self.assertNotIn("TURN DIAL TO ADJUST", gui)
-        self.assertIn('album_art_stream/album_art_stream.h', app)
-        # Same core-1 requirement as Sonos: a core-0 TLS fetch aborts.
         self.assertIn("ALBUM_ART::draw_via_app_cpu", app)
-        self.assertIn("esp_crt_bundle_attach", (ROOT / "main/apps/utilities/album_art_stream/album_art_stream.h").read_text())
+        # Album art must be downscaled per CDN: MA now serves Apple Music
+        # artwork (mzstatic 1000x1000, ~220 KB) which the 16 KB HTTPS staging
+        # buffer cannot hold, so the Sonos page showed no cover (2026-10-22).
+        stream_src = (ROOT / "main/apps/utilities/album_art_stream/album_art_stream.h").read_text()
+        self.assertIn("mzstatic.com/image/thumb/", stream_src)
+        self.assertIn("240x240bb.jpg", stream_src)
+        # ... and over plain HTTP: Apple's CDN answers http with no redirect,
+        # which avoids the TLS handshake that failed on this device.
+        self.assertIn('picture.replace(0, 8, "http://");', stream_src)
+        # QQ covers use the same treatment generically (any R<w>x<h> -> R150x150
+        # on y.qq.com / y.gtimg.cn), so switching MA's source between Apple and
+        # QQ keeps covers fast.
+        self.assertIn("y.gtimg.cn/", stream_src)
+        self.assertIn("R300x300", stream_src)
+        self.assertIn("y.qq.com/", app)
+        self.assertIn("rewritable_cdn", app)
+        # Small CDN copy first, HA LAN proxy as the fallback: this device
+        # intermittently fails to resolve the CDN host.
+        self.assertIn("falling back to the HA proxy", app)
+        # A failing cover must back off instead of retrying every poll (that
+        # starved the encoder and made the dial feel dead).
+        self.assertIn("art_retry_after_ms", app_h)
+        self.assertIn("ART_MAX_FAILURES_PER_TRACK", app)
+        # Small http covers are buffered and decoded from memory; only big
+        # payloads stream.
+        self.assertIn("short http cover", stream_src)
+        self.assertIn("entity_picture_local", app_h)
+        self.assertIn("HTTPS_STAGE_BYTES", stream_src)
+        # The staging buffer must be reserved at boot: a lazy malloc inside
+        # the poll loop fails on the fragmented heap ("no https staging
+        # buffer"), which left every cover blank (2026-10-22).
+        # Artwork is fetched through HA's LAN media proxy when the entity
+        # offers one: the external CDN path fails intermittently with
+        # ESP_ERR_HTTP_CONNECT on this WiFi, while LAN requests are fine.
+        self.assertIn("entity_picture_local", (ROOT / "main/apps/utilities/ha_client/ha_client.h").read_text())
+        self.assertIn("media.entity_picture_local.empty()", app)
+        self.assertIn("reserve_staging", stream_src)
+        # The queue header buffer is boot-reserved too: an 8 KB malloc inside
+        # the app fails on the fragmented heap and surfaced as
+        # "MA QUEUE UNAVAILABLE".
+        client_src = (ROOT / "main/apps/utilities/ha_client/ha_client.cpp").read_text()
+        self.assertIn("reserve_queue_buffer", client_src)
+        self.assertIn("HA_CLIENT::reserve_queue_buffer()", (ROOT / "main/main.cpp").read_text())
+        # 10 items keep the queue fetch around 57 KB instead of 92 KB.
+        self.assertIn("MUSIC_ASSISTANT_QUEUE_MAX_ITEMS = 10",
+                      (ROOT / "main/apps/utilities/ha_client/ha_client.h").read_text())
+        # The first HTTPS attempt after entry/track change fails with status -1
+        # while the TLS RX buffer is reallocated; it must be retried inside the
+        # same task instead of waiting for the next 3 s poll.
+        self.assertIn("fetch_draw_once", stream_src)
+        self.assertIn("artwork unavailable after retry", stream_src)
+        self.assertIn("ALBUM_ART::reserve_staging()", (ROOT / "main/main.cpp").read_text())
         self.assertIn("_refresh_album_art_snapshot", app)
         self.assertIn("media changed while artwork was loading", app)
-        self.assertIn("config.timeout_ms = 5000", (ROOT / "main/apps/utilities/album_art_stream/album_art_stream.h").read_text())
-        self.assertIn("WIFI_CONNECT::connect(HOMEPOD_WIFI_SSID, HOMEPOD_WIFI_PASSWORD, 4000)", app)
-        self.assertIn("Show metadata immediately after HA state arrives", app)
-        self.assertIn("drawJpg", (ROOT / "main/apps/utilities/album_art_stream/album_art_stream.h").read_text())
-        self.assertIn("entity_picture", app_h)
-        self.assertIn("Music Assistant can rotate signed URLs", app)
-        self.assertIn("A new title is the reliable track boundary", app)
-        self.assertIn("media_duration", app_h)
-        self.assertIn("PROGRESS_REFRESH_MS = 500", app)
-        self.assertIn("MARQUEE_REFRESH_MS = 250", app)
-        self.assertIn("_handle_title_marquee", app)
-        self.assertIn("marquee_offset_px", app_h)
-        self.assertNotIn("ROTATION_REFRESH_MS", app)
-        self.assertNotIn("_handle_artwork_rotation", app)
-        self.assertNotIn("artwork_rotation_degrees", app_h)
-        self.assertIn("VOLUME_DISPLAY_MS = 1200", app)
-        self.assertIn("CONTROLS_DISPLAY_MS = 3000", app)
-        self.assertIn("volume_display_until_ms", app_h)
-        self.assertIn("controls_visible_until_ms", app_h)
-        self.assertIn("_handle_controls_timeout", app)
-        self.assertIn("controls_visible", app_h)
-        self.assertIn("renderBottomOverlay", gui_h)
-        self.assertIn("showControls", gui_h)
-        self.assertIn("showVolume", gui_h)
-        self.assertIn("fillArc", gui)
-        self.assertIn("ring_inner_radius = 117", gui)
-        self.assertIn("ring_outer_radius = 120", gui)
-        self.assertIn("ratio > _last_progress_ratio", gui)
-        self.assertIn("Hidden overlays no longer cause repeated photo-strip transfers", gui)
-        self.assertIn("refresh_controls", gui)
-        self.assertIn("refresh_volume", gui)
-        self.assertNotIn("renderRotatingPlaying", gui_h)
-        self.assertNotIn("renderRotationAccent", gui_h)
-        self.assertNotIn("draw_cd_rotation_accent", gui)
-        self.assertNotIn("pushRotateZoom", gui)
-        self.assertIn("media_position_updated_at", app)
-        self.assertNotIn("last_entity_refresh_ms", app_h)
-        self.assertIn("parse_ha_utc_timestamp", app)
-        self.assertNotIn('"PLAYING"', gui)
-        self.assertIn("media_previous_track", app)
-        self.assertIn("media_play_pause", app)
-        self.assertIn("media_next_track", app)
-        self.assertIn("PlaybackButton::PREVIOUS", gui)
-        self.assertIn("PlaybackButton::NEXT", gui)
-        self.assertNotIn('drawCenterString("HOME POD"', gui)
-        self.assertIn("VOL %d%%", gui)
-        self.assertIn("y >= 98 && y <= 142", app)
-        self.assertIn("x >= 38 && x <= 82", app)
-        self.assertIn("x >= 158 && x <= 202", app)
-        self.assertIn("A hidden control layer consumes its first tap", app)
-        self.assertIn("_handle_volume_indicator_timeout", app)
-        self.assertIn("titleNeedsMarquee", gui_h)
-        self.assertIn("renderTitleMarquee", gui_h)
-        self.assertIn("_restoreCanvasRegion", gui_h)
-        self.assertIn("getBuffer", gui)
-        self.assertIn("RESTORE_BUFFER_PIXELS = SCREEN_SIZE * 27", gui_h)
-        self.assertIn("MARQUEE_WIDTH = 170", gui_h)
-        self.assertIn("_marquee_sprite", gui_h)
-        self.assertIn("setBuffer(_restore_buffer.data()", gui)
-        self.assertIn("Reuse the already-allocated compact transfer buffer", gui)
-        self.assertNotIn("createSprite", gui)
-        self.assertIn("std::copy_n", gui)
-        self.assertIn("fixed 240px source stride", gui)
-        self.assertIn("setClipRect", gui)
-        self.assertIn("pushSprite(_canvas->getParent(), TITLE_X", gui)
-        self.assertIn("clearClipRect", gui)
-        self.assertNotIn("_button_background", gui)
-        self.assertNotIn("_volume_background", gui)
-        self.assertNotIn("fillRectAlpha(bar_x", gui)
-        self.assertNotIn("VOLUME_ROW_Y", gui_h)
-        self.assertNotIn("PROGRESS_ROW_Y", gui)
-        self.assertIn("_canvas->setFont(GUI_FONT_CN_SMALL);", gui)
-        self.assertIn("canvas->setTextSize(1.0f);", gui)
-        self.assertIn("BUTTON_Y = 120", gui)
-        self.assertIn("TITLE_X = 35", gui)
-        self.assertIn("TITLE_WIDTH = 170", gui)
-        self.assertIn("TITLE_Y = 151", gui)
-        self.assertIn("ARTIST_Y = 180", gui)
-        self.assertIn("VOLUME_Y = 207", gui)
-        self.assertIn("VOLUME_REGION_X = 80", gui)
-        self.assertIn("VOLUME_REGION_WIDTH = 80", gui)
-        self.assertIn("_restoreCanvasRegion(VOLUME_REGION_X, VOLUME_REGION_Y", gui)
-        self.assertNotIn("_restoreCanvasRegion(0, VOLUME_REGION_Y, SCREEN_SIZE", gui)
-        self.assertIn("PROGRESS_REFRESH_MS", app)
-        self.assertIn("_handle_progress();", app)
-        self.assertIn("_handle_title_marquee();", app)
-        self.assertIn("raw_title + gap + raw_title", gui)
-        self.assertIn("cycle_width", gui)
-        self.assertNotIn("split_two_line_label", gui)
-        self.assertIn("#include \"../app_homepod/app_homepod.h\"", launcher_h)
-        self.assertIn("case 10:", launcher)
-        self.assertIn("new MOONCAKE::USER_APP::AppHomePod", launcher)
-        self.assertIn("ICON_NUM                    11", render)
-        self.assertIn("\"HOME\", \"POD\"", render)
-        self.assertIn("image_data_icon_homepod", render)
-        self.assertIn("drawCenterString(\"POD\"", render)
-        self.assertIn("y - (is_selected ? 9 : 8)", render)
-        self.assertNotIn("_draw_top_icon", gui)
-        self.assertIn("static_cast<int>(icon_list.size())", launcher)
-        self.assertIn("DEFAULT_SELECTED_APP = 6", launcher)
-        self.assertIn("State { CONNECTING, POLLING, ERROR }", app_h)
 
     def test_reachy_video_page_is_removed(self):
         header = (ROOT / "main/apps/app_reachy/app_reachy.h").read_text()

@@ -1,9 +1,11 @@
 /**
- * @brief Controls a Sonos speaker through Home Assistant's REST API.
+ * @brief Controls two speakers (Sonos + HomePod) through Home Assistant.
  *
- * The playing view uses a streamed cover-art canvas plus small incremental
- * overlays; touch reveals prev/play-pause/next, the encoder changes volume,
- * and the encoder button exits the app.
+ * Both players share one player page, like the tabs of the ai-passport
+ * player app: a double click of the encoder button flips between the SONOS
+ * and HOMEPOD pages, the dial changes volume (a vertical swipe works too),
+ * a horizontal swipe on the Sonos page opens the Music Assistant queue, and
+ * a single click exits the app.
  */
 #pragma once
 
@@ -22,18 +24,40 @@ namespace MOONCAKE
         {
             enum class State { CONNECTING, POLLING, ERROR };
             enum class View { NOW_PLAYING, QUEUE_LOADING, QUEUE, QUEUE_ERROR };
+            /* One app, two speakers: the dial flips between these pages, like
+               the Sonos/HomePod tabs of the ai-passport player. */
+            enum class Page { SONOS = 0, HOMEPOD = 1 };
+            constexpr int PAGE_COUNT = 2;
+
+            /* Per-page speaker config: both speakers live on the same HA
+               instance, so only the entity ids and the queue capability
+               differ. */
+            struct PageCfg
+            {
+                const char* label;
+                const char* base_url;
+                const char* token;
+                const char* entity_id;
+                const char* alt_entity_id;   /* "" when there is none */
+                bool has_queue;
+                /* Source name to select when the speaker is stolen by another
+                   input (HDMI/TV). "" when that makes no sense for the page. */
+                const char* queue_source;
+            };
 
             struct Data_t
             {
                 HAL::HAL* hal = nullptr;
                 State state = State::CONNECTING;
                 View view = View::NOW_PLAYING;
+                Page page = Page::SONOS;
                 std::string error_message;
                 std::string queue_message;
                 std::string media_state;
                 std::string title;
                 std::string artist;
-                std::string entity_picture;
+                std::string entity_picture;        /* chosen source */
+                std::string entity_picture_local;  /* HA proxy fallback */
                 std::string art_key;
                 std::string media_position_updated_at;
                 float media_position = 0.0f;
@@ -47,13 +71,26 @@ namespace MOONCAKE
                 uint32_t volume_display_until_ms = 0;
                 uint32_t controls_visible_until_ms = 0;
                 bool has_album_art = false;
+                /* Backoff after a failed cover fetch: without it the app
+                   retried every poll, and the blocking decode starved the
+                   encoder/touch so the dial looked dead. */
+                uint32_t art_retry_after_ms = 0;
+                int art_fail_count = 0;
                 bool controls_visible = false;
-                bool ma_source_active = false;
+                bool alt_source_active = false;
                 HA_CLIENT::MusicAssistantQueueResult queue;
                 int queue_selected_index = 0;
                 uint32_t last_queue_render_ms = 0;
                 int poll_fail_count = 0;
                 bool volume_dirty = false;
+                /* A muted speaker swallows volume changes, so remember both
+                   the state and whether the user is asking for more. */
+                bool muted = false;
+                bool volume_up_intent = false;
+                /* The Arc was taken over by its HDMI input: HA still reports
+                   "playing" with media_title "TV Audio", so this must not be
+                   rendered as a track (see _reclaim_queue). */
+                bool external_input = false;
                 uint32_t last_volume_change_ms = 0;
             };
         }
@@ -64,7 +101,11 @@ namespace MOONCAKE
                 const char* _tag = "AppSonos";
 
                 void _refresh_state();
+                const SONOS::PageCfg& _page() const;
+                void _switch_page(int direction);
                 const char* _control_entity_id() const;
+                bool _push_volume();
+                bool _reclaim_queue();
                 bool _refresh_album_art();
                 bool _refresh_album_art_snapshot();
                 float _current_position() const;

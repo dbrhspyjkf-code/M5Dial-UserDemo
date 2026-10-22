@@ -26,7 +26,7 @@
 #define ICON_TAG_UP_OFFSET          -24
 #define ICON_TAG_DOWN_OFFSET        0
 
-#define ICON_NUM                    11
+#define ICON_NUM                    10
 
 
 /* Strucut to hold icon value */
@@ -53,8 +53,7 @@ static std::array<uint32_t, ICON_NUM> icon_color_list = {
     0x008CD6,
     0x008C3E, /* ANSWER BOOK: 565 编码的蓝紫 #8B87F0, 与位图底色一致 */
     0xB565F3,
-    0xFF6FAE,
-    0x7B61FF
+    0xFF6FAE
     // 0x000000
 };
 /* Icon tag */
@@ -68,8 +67,8 @@ static std::array<std::string, ICON_NUM * 2> icon_tag_list = {
     "REACHY", "",
     "ANSWER", "BOOK",
     "TIMER", "",
-    "SONOS", "",
-    "HOME", "POD"
+    /* 一个应用管两台播放器 (Sonos / HomePod, 拨盘左右切页) */
+    "SPEAKER", ""
 };
 /* Icon pic */
 static std::array<const uint16_t*, ICON_NUM> icon_pic_list = {
@@ -82,8 +81,7 @@ static std::array<const uint16_t*, ICON_NUM> icon_pic_list = {
     image_data_icon_reachy,
     image_data_icon_answer,
     image_data_icon_timer,
-    image_data_icon_sonos,
-    image_data_icon_homepod
+    image_data_icon_sonos
 };
 /* Sprite to render icon with transparency */
 static LGFX_Sprite icon_sprite_list[ICON_NUM];
@@ -139,17 +137,7 @@ struct LauncherRender_CB_t : public SMOOTH_MENU::SimpleMenuCallback_t
                     icon_list[i].color
                 );
 
-                if (i == 10)
-                {
-                    // HomePod is deliberately word-mark only: no bitmap icon.
-                    _canvas->setFont(GUI_FONT_CN_SMALL);
-                    _canvas->setTextSize(is_selected ? 1.1f : 1.0f);
-                    _canvas->setTextColor(TFT_WHITE);
-                    // drawCenterString uses y as the glyph top, so lift it
-                    // by half the glyph height to center it in the old icon.
-                    _canvas->drawCenterString("POD", x, y - (is_selected ? 9 : 8));
-                }
-                else if (is_selected)
+                if (is_selected)
                 {
                     icon_sprite_list[i].pushRotateZoom(_canvas, x, y, 0, 1.1, 1.1, TFT_BLACK);
                 }

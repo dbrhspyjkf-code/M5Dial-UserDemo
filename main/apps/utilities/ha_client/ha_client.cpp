@@ -103,7 +103,7 @@ namespace HA_CLIENT
      */
     static bool _perform(const char* base_url, const char* token, const char* path,
                          esp_http_client_method_t method, const char* body,
-                         HttpResponseBuffer* resp_buf)
+                         HttpResponseBuffer* resp_buf, int* status_out = nullptr)
     {
         xSemaphoreTake(s_mutex, portMAX_DELAY);
 
@@ -144,6 +144,10 @@ namespace HA_CLIENT
         esp_err_t err = esp_http_client_perform(s_client);
         int status = esp_http_client_get_status_code(s_client);
         s_last_call_ms = now_ms;
+        if (status_out != nullptr)
+        {
+            *status_out = status;
+        }
 
         if (err != ESP_OK || status != 200)
         {
@@ -171,7 +175,8 @@ namespace HA_CLIENT
         snprintf(path, sizeof(path), "/api/states/%s", entity_id);
 
         ResponseBuffer resp_buf;
-        if (!_perform(base_url, token, path, HTTP_METHOD_GET, nullptr, &resp_buf))
+        if (!_perform(base_url, token, path, HTTP_METHOD_GET, nullptr, &resp_buf,
+                      &result.http_status))
         {
             return result;
         }
@@ -222,6 +227,12 @@ namespace HA_CLIENT
                 result.entity_picture = entity_picture->valuestring;
             }
 
+            cJSON* entity_picture_local = cJSON_GetObjectItem(attributes, "entity_picture_local");
+            if (cJSON_IsString(entity_picture_local))
+            {
+                result.entity_picture_local = entity_picture_local->valuestring;
+            }
+
             cJSON* media_position = cJSON_GetObjectItem(attributes, "media_position");
             if (cJSON_IsNumber(media_position))
             {
@@ -246,6 +257,28 @@ namespace HA_CLIENT
                 result.volume = (float)volume->valuedouble;
             }
 
+            cJSON* app_id = cJSON_GetObjectItem(attributes, "app_id");
+            if (cJSON_IsString(app_id))
+            {
+                result.app_id = app_id->valuestring;
+            }
+
+            cJSON* source = cJSON_GetObjectItem(attributes, "source");
+            if (cJSON_IsString(source))
+            {
+                result.source = source->valuestring;
+            }
+
+            cJSON* muted = cJSON_GetObjectItem(attributes, "is_volume_muted");
+            if (cJSON_IsBool(muted))
+            {
+                result.muted = cJSON_IsTrue(muted);
+            }
+            else if (cJSON_IsString(muted) && muted->valuestring != nullptr)
+            {
+                result.muted = strcmp(muted->valuestring, "true") == 0;
+            }
+
         }
 
         cJSON_Delete(root);
@@ -253,7 +286,14 @@ namespace HA_CLIENT
         return result;
     }
 
-    constexpr size_t MUSIC_ASSISTANT_QUEUE_RESPONSE_BYTES = 8192;
+    // Measured 1.9 KB for a 44-item queue (the header carries only the
+    // current/next item), so 4 KB leaves 2x headroom while keeping the heap
+    // free for the 32 KB cover staging buffer.
+    constexpr size_t MUSIC_ASSISTANT_QUEUE_RESPONSE_BYTES = 4096;
+    /* Link-time storage: the 8 KB heap allocation used to fail on the
+       fragmented heap ("insufficient memory for response"). Static .bss keeps
+       it contiguous and leaves the heap for the app object. */
+    static char s_queue_response[MUSIC_ASSISTANT_QUEUE_RESPONSE_BYTES];
 
     static cJSON* _find_music_assistant_player_response(cJSON* node, const char* entity_id,
                                                          int depth = 0)
@@ -291,17 +331,19 @@ namespace HA_CLIENT
         snprintf(destination, destination_bytes, "%s", value->valuestring);
     }
 
+    size_t reserve_queue_buffer()
+    {
+        // Static storage; nothing to allocate.
+        return MUSIC_ASSISTANT_QUEUE_RESPONSE_BYTES;
+    }
+
     bool get_music_assistant_queue(const char* base_url, const char* token,
                                    const char* entity_id, MusicAssistantQueueResult& result)
     {
         result.clear();
-        char* response_data = static_cast<char*>(
-            heap_caps_malloc(MUSIC_ASSISTANT_QUEUE_RESPONSE_BYTES, MALLOC_CAP_8BIT));
-        if (response_data == nullptr)
-        {
-            ESP_LOGE(TAG, "music assistant queue: insufficient memory for response");
-            return false;
-        }
+        const uint32_t started_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+        char* response_data = s_queue_response;
+        const bool temporary = false;
 
         HttpResponseBuffer response;
         response.data = response_data;
@@ -313,7 +355,10 @@ namespace HA_CLIENT
                                          HTTP_METHOD_POST, body, &response);
         if (!request_ok)
         {
-            heap_caps_free(response_data);
+            if (temporary)
+            {
+                heap_caps_free(response_data);
+            }
             return false;
         }
         if (response.truncated)
@@ -321,7 +366,10 @@ namespace HA_CLIENT
             result.truncated = true;
             ESP_LOGW(TAG, "music assistant queue response exceeded %u bytes",
                      static_cast<unsigned>(MUSIC_ASSISTANT_QUEUE_RESPONSE_BYTES));
-            heap_caps_free(response_data);
+            if (temporary)
+            {
+                heap_caps_free(response_data);
+            }
             return false;
         }
 
@@ -329,7 +377,10 @@ namespace HA_CLIENT
         if (root == nullptr)
         {
             ESP_LOGE(TAG, "music assistant queue: JSON parse failed");
-            heap_caps_free(response_data);
+            if (temporary)
+            {
+                heap_caps_free(response_data);
+            }
             return false;
         }
 
@@ -341,7 +392,10 @@ namespace HA_CLIENT
         {
             ESP_LOGE(TAG, "music assistant queue: entity response missing");
             cJSON_Delete(root);
-            heap_caps_free(response_data);
+            if (temporary)
+            {
+                heap_caps_free(response_data);
+            }
             return false;
         }
 
@@ -354,7 +408,10 @@ namespace HA_CLIENT
         {
             ESP_LOGE(TAG, "music assistant queue: no queue_id in response");
             cJSON_Delete(root);
-            heap_caps_free(response_data);
+            if (temporary)
+            {
+                heap_caps_free(response_data);
+            }
             return false;
         }
 
@@ -370,10 +427,14 @@ namespace HA_CLIENT
                 items_count->valueint > 65535 ? 65535 : items_count->valueint);
         }
 
-        ESP_LOGI(TAG, "music assistant queue: queue_id found, current=%d, total=%u",
-                 result.current_index, static_cast<unsigned>(result.total_count));
+        ESP_LOGI(TAG, "music assistant queue: queue_id found, current=%d, total=%u (%u ms)",
+                 result.current_index, static_cast<unsigned>(result.total_count),
+                 static_cast<unsigned>(static_cast<uint32_t>(esp_timer_get_time() / 1000) - started_ms));
         cJSON_Delete(root);
-        heap_caps_free(response_data);
+        if (temporary)
+        {
+            heap_caps_free(response_data);
+        }
         result.ok = true;
         return true;
     }
@@ -600,6 +661,7 @@ namespace HA_CLIENT
             return false;
         }
 
+        const uint32_t started_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000);
         cJSON* args = cJSON_CreateObject();
         cJSON* payload = cJSON_CreateObject();
         char* body = nullptr;
@@ -669,9 +731,10 @@ namespace HA_CLIENT
                 {
                     result.limited = parser.seen_items > result.item_count ||
                                      result.total_count > result.item_count;
-                    ESP_LOGI(TAG, "music assistant items: %u parsed of %u seen",
+                    ESP_LOGI(TAG, "music assistant items: %u parsed of %u seen (%u ms)",
                              static_cast<unsigned>(result.item_count),
-                             static_cast<unsigned>(parser.seen_items));
+                             static_cast<unsigned>(parser.seen_items),
+                             static_cast<unsigned>(static_cast<uint32_t>(esp_timer_get_time() / 1000) - started_ms));
                     ok = true;
                 }
                 else
@@ -907,6 +970,26 @@ namespace HA_CLIENT
                  entity_id, volume);
 
         return _post_json(base_url, token, "/api/services/media_player/volume_set", body);
+    }
+
+    bool set_mute(const char* base_url, const char* token,
+                  const char* entity_id, bool muted)
+    {
+        char body[160];
+        snprintf(body, sizeof(body), "{\"entity_id\": \"%s\", \"is_volume_muted\": %s}",
+                 entity_id, muted ? "true" : "false");
+
+        return _post_json(base_url, token, "/api/services/media_player/volume_mute", body);
+    }
+
+    bool select_source(const char* base_url, const char* token,
+                       const char* entity_id, const char* source)
+    {
+        char body[192];
+        snprintf(body, sizeof(body), "{\"entity_id\": \"%s\", \"source\": \"%s\"}",
+                 entity_id, source);
+
+        return _post_json(base_url, token, "/api/services/media_player/select_source", body);
     }
 
 

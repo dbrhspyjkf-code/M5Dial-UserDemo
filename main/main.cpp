@@ -23,6 +23,7 @@
 #include "apps/utilities/idle_screen/idle_screen.h"
 #include "apps/utilities/ntp_sync/ntp_sync.h"
 #include "apps/utilities/led_matrix/led_matrix.h"
+#include "apps/utilities/album_art_stream/album_art_stream.h"
 
 #define delay(ms) vTaskDelay(pdMS_TO_TICKS(ms))
 
@@ -32,6 +33,14 @@ extern "C" void app_main(void)
 
     /* Hardware init */
     hal.init();
+
+    /* Reserve the album-art HTTPS staging buffer here, while the heap is
+       still contiguous: by the time a player polls for covers the largest
+       free block is a few KB and the allocation always failed. */
+    ESP_LOGI("main", "album-art staging buffer: %u B",
+             static_cast<unsigned>(ALBUM_ART::reserve_staging()));
+    ESP_LOGI("main", "queue-header buffer: %u B",
+             static_cast<unsigned>(HA_CLIENT::reserve_queue_buffer()));
     // HAL::encoder_test(hal);
     // HAL::tp_test(hal);
     // HAL::rtc_test(hal);

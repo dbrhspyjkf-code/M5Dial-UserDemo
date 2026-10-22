@@ -14,7 +14,6 @@
 #include "icon_deepseek.h"
 #include "icon_email.h"
 #include "icon_fan.h"
-#include "icon_homepod.h"
 #include "icon_lcd.h"
 #include "icon_more.h"
 #include "icon_reachy.h"
