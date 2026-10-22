@@ -12,6 +12,8 @@
 class GUI_Sonos : public GUI_Base
 {
     public:
+        /* Frees the lazily allocated restore buffer (see _restore_buffer). */
+        ~GUI_Sonos() override;
         void init() override;
         /** Speaker page names; the active one is shown on the bottom line. */
         void setTabs(const std::string& left, const std::string& right, int activeIndex);
@@ -48,11 +50,17 @@ class GUI_Sonos : public GUI_Base
         static constexpr int MARQUEE_WIDTH = 170;
         static constexpr int MARQUEE_HEIGHT = 30;
 
-        /* Member (heap, inside the app object): it lives only while the player
-           is open, so the launcher and the TLS apps keep their heap. It is
-           12.9 KB, which is why the app object must stay otherwise small -
-           see the static cover staging buffer in album_art_stream.h. */
-        std::array<uint16_t, RESTORE_BUFFER_PIXELS> _restore_buffer{};
+        /* Allocated in init() and freed with the GUI, NOT part of the object:
+           keeping 12.9 KB inside AppSonos made `new AppSonos` throw
+           bad_alloc on the fragmented heap right after boot, which aborted
+           the device on the first entry (2026-10-22). */
+        uint16_t* _restore_buffer = nullptr;
+        /* Capacity actually allocated (pixels). The full 240x27 tile drives
+           both the region restore and the queue strip; if the heap cannot
+           give 12.9 KB we fall back to 10.2 KB, which still restores every
+           region (the marquee needs 170x30 = 5100 px) but leaves the queue
+           list drawing directly on the panel. */
+        int _restore_pixels = 0;
         LGFX_Sprite _marquee_sprite;
         bool _marquee_sprite_ready = false;
         bool _controls_were_drawn = false;

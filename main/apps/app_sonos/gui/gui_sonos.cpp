@@ -2,7 +2,10 @@
  * @file gui_sonos.cpp
  */
 #include "gui_sonos.h"
+#include "../../utilities/album_art_stream/album_art_stream.h"
 #include <algorithm>
+#include <cstdlib>
+#include "esp_log.h"
 #include <cmath>
 #include <cstdio>
 
@@ -210,19 +213,48 @@ namespace
     }
 }
 
+GUI_Sonos::~GUI_Sonos()
+{
+    // The restore buffer is the static cover staging buffer, so only the
+    // sprites' references have to be dropped.
+    _marquee_sprite.setBuffer(nullptr, MARQUEE_WIDTH, MARQUEE_HEIGHT);
+    _queue_strip.setBuffer(nullptr, 240, QUEUE_STRIP_HEIGHT);
+}
+
 void GUI_Sonos::init()
 {
+    if (_restore_buffer == nullptr)
+    {
+        // Share ALBUM_ART's static staging buffer (24 KB): no heap allocation,
+        // cannot fail, and it is never needed for a cover at the same moment a
+        // frame is being restored. Saves 12.9 KB of a very tight heap.
+        size_t bytes = 0;
+        uint8_t* shared = ALBUM_ART::staging_buffer(&bytes);
+        _restore_buffer = reinterpret_cast<uint16_t*>(shared);
+        const int pixels = static_cast<int>(bytes / sizeof(uint16_t));
+        _restore_pixels = pixels < static_cast<int>(RESTORE_BUFFER_PIXELS)
+                              ? pixels : static_cast<int>(RESTORE_BUFFER_PIXELS);
+        ESP_LOGI("sonos_gui", "restore buffer: %d px (shared, %s)",
+                 _restore_pixels,
+                 _restore_pixels >= static_cast<int>(RESTORE_BUFFER_PIXELS)
+                     ? "queue strips" : "restores only");
+    }
+
     // The small marquee Sprite reuses the same compact transfer buffer, which
-    // avoids any second 240×240 image allocation while cover decoding runs.
+    // avoids any second 240x240 image allocation while cover decoding runs.
     _marquee_sprite.setColorDepth(16);
-    _marquee_sprite.setBuffer(_restore_buffer.data(), MARQUEE_WIDTH, MARQUEE_HEIGHT);
-    _marquee_sprite_ready = _marquee_sprite.getBuffer() != nullptr;
+    _marquee_sprite.setBuffer(_restore_buffer, MARQUEE_WIDTH, MARQUEE_HEIGHT);
+    _marquee_sprite_ready = _restore_buffer != nullptr &&
+                            _marquee_sprite.getBuffer() != nullptr;
 
     // Queue strips share that buffer too (queue and marquee never render at
     // the same time): 240*27 == RESTORE_BUFFER_PIXELS exactly.
     _queue_strip.setColorDepth(16);
-    _queue_strip.setBuffer(_restore_buffer.data(), 240, QUEUE_STRIP_HEIGHT);
-    _queue_strip_ready = _queue_strip.getBuffer() != nullptr;
+    _queue_strip_ready = _restore_buffer != nullptr &&
+                         _restore_pixels >= static_cast<int>(RESTORE_BUFFER_PIXELS);
+    _queue_strip.setBuffer(_queue_strip_ready ? _restore_buffer : nullptr,
+                           240, QUEUE_STRIP_HEIGHT);
+    _queue_strip_ready = _queue_strip_ready && _queue_strip.getBuffer() != nullptr;
 }
 
 void GUI_Sonos::setTabs(const std::string& left, const std::string& right, int activeIndex)
@@ -258,11 +290,13 @@ void GUI_Sonos::renderQueueError(const std::string& message)
     target->setFont(GUI_FONT_CN_SMALL);
     target->setTextSize(1.0f);
     target->setTextColor(TFT_WHITE);
-    target->drawString("QUEUE", 14, 10);
+    target->drawCenterString("QUEUE", SCREEN_CENTER, 14);
     target->setTextColor(TFT_RED);
     target->drawCenterString(compact_label(target, message, 210).c_str(), SCREEN_CENTER, 107);
     target->setTextColor(0xBDF7);
-    target->drawCenterString("SWIPE RIGHT TO GO BACK", SCREEN_CENTER, 215);
+    // y=215 sits outside the visible circle at that width; 200 keeps the
+    // whole hint legible.
+    target->drawCenterString("SWIPE RIGHT TO GO BACK", SCREEN_CENTER, 200);
 }
 
 void GUI_Sonos::renderQueueLoading()
@@ -274,9 +308,9 @@ void GUI_Sonos::renderQueueLoading()
     target->setFont(GUI_FONT_CN_SMALL);
     target->setTextSize(1.0f);
     target->setTextColor(TFT_WHITE);
-    target->drawString("QUEUE", 14, 10);
+    target->drawCenterString("QUEUE", SCREEN_CENTER, 14);
     target->drawCenterString("LOADING QUEUE...", SCREEN_CENTER, 107);
-    target->drawCenterString("SWIPE RIGHT TO GO BACK", SCREEN_CENTER, 215);
+    target->drawCenterString("SWIPE RIGHT TO GO BACK", SCREEN_CENTER, 200);
 }
 
 void GUI_Sonos::resetQueueScroll(int selectedIndex)
@@ -314,13 +348,15 @@ void GUI_Sonos::renderQueue(const HA_CLIENT::MusicAssistantQueueResult& queue, i
     panel->setFont(GUI_FONT_CN_SMALL);
     panel->setTextSize(1.0f);
     panel->setTextColor(TFT_WHITE);
-    panel->drawString("QUEUE", 14, 10);
-
+    // Round 240x240 panel: at y=14 only x ~64..176 is visible, so the old
+    // corner-aligned "QUEUE" (x=14) and counter (right-aligned at 226) showed
+    // up as two white dots. Centre the position readout instead - it is the
+    // only information needed here and it fits the visible chord.
     char count[24];
     snprintf(count, sizeof(count), "%u/%u",
              static_cast<unsigned>(queue.first_index + selectedIndex + 1),
              static_cast<unsigned>(queue.total_count));
-    panel->drawRightString(count, 226, 10);
+    panel->drawCenterString(count, SCREEN_CENTER, 14);
 
     const int first = std::max(0, static_cast<int>(std::floor(_queue_scroll_pos))
                                     - QUEUE_SIDE_ROWS - 1);
@@ -427,8 +463,8 @@ void GUI_Sonos::renderPlaying(const std::string& /*title*/, const std::string& /
 
 void GUI_Sonos::_restoreCanvasRegion(int x, int y, int width, int height)
 {
-    if (width <= 0 || height <= 0 || width > SCREEN_SIZE ||
-        width * height > RESTORE_BUFFER_PIXELS)
+    if (_restore_buffer == nullptr || width <= 0 || height <= 0 ||
+        width > SCREEN_SIZE || width * height > _restore_pixels)
     {
         return;
     }
@@ -437,9 +473,9 @@ void GUI_Sonos::_restoreCanvasRegion(int x, int y, int width, int height)
     for (int row = 0; row < height; ++row)
     {
         std::copy_n(source + (y + row) * SCREEN_SIZE + x, width,
-                    _restore_buffer.data() + row * width);
+                    _restore_buffer + row * width);
     }
-    _canvas->getParent()->pushImage(x, y, width, height, _restore_buffer.data());
+    _canvas->getParent()->pushImage(x, y, width, height, _restore_buffer);
 }
 
 void GUI_Sonos::_drawProgressRing(lgfx::v1::LGFXBase* canvas, float positionSeconds,

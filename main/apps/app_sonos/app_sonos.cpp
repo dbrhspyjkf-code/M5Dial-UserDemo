@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <ctime>
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 
 using namespace MOONCAKE::USER_APP;
 using namespace MOONCAKE::USER_APP::SONOS;
@@ -34,6 +35,12 @@ namespace
     // Covers: give up quickly on a bad link so the dial stays responsive.
     constexpr uint32_t ART_RETRY_BACKOFF_MS = 5000;
     constexpr int ART_MAX_FAILURES_PER_TRACK = 3;
+    // Every attempt opens a new TCP connection, and a closed connection sits
+    // in TIME_WAIT; retrying in 400 ms churned the 10-socket pool empty, after
+    // which cover AND queue requests failed with "sock < 0" for minutes.
+    // One attempt per poll (2 s) at most.
+    constexpr uint32_t ART_RETRY_NEXT_SOURCE_MS = 2500;
+    constexpr size_t ART_MIN_FREE_HEAP = 16 * 1024;
     constexpr int QUEUE_PREVIEW_ROWS = 2;
     constexpr uint8_t ALBUM_ART_DARKEN_ALPHA = 70;
     /* Dial page order. Each page is one speaker; both live on the same HA
@@ -250,6 +257,7 @@ void AppSonos::_switch_page(int direction)
     _data.art_key.clear();
     _data.has_album_art = false;
     _data.art_fail_count = 0;
+    _data.art_stage = 0;
     _data.art_retry_after_ms = 0;
     _data.marquee_offset_px = 0;
     _data.last_marquee_render_ms = millis();
@@ -389,63 +397,83 @@ bool AppSonos::_refresh_album_art()
     const std::string key = make_art_key(_data);
     if (key == _data.art_key)
     {
-        return false;
+        return false;      // artwork for this track is already on the canvas
     }
-
-    // A failing cover must not hog the main loop: the whole fetch+decode runs
-    // synchronously, and retrying on every poll made the dial feel dead
-    // (2026-10-22). Back off between attempts and stop after a few failures
-    // for this track; a new track resets the counter.
+    if (_data.view != View::NOW_PLAYING)
+    {
+        return false;      // the queue page has no cover
+    }
     if (static_cast<int32_t>(millis() - _data.art_retry_after_ms) < 0)
     {
         return false;
     }
-
-    _data.has_album_art = false;
     if (_data.entity_picture.empty())
     {
+        // Nothing to show for this track: fall back to the theme background.
+        _data.has_album_art = false;
         _data.art_key = key;
         return true;
     }
-
-    // External covers (e.g. Music Assistant -> y.qq.com) are HTTPS; the
-    // fetch + decode must run on core 1 - see ALBUM_ART::draw_via_app_cpu.
-    bool drew = ALBUM_ART::draw_via_app_cpu(_data.hal->canvas, _page().base_url,
-                                            _page().token, _data.entity_picture);
-    if (!drew && !_data.entity_picture_local.empty() &&
-        _data.entity_picture_local != _data.entity_picture)
+    // The fetch needs an HTTP client, a task stack and the JPEG decoder. With
+    // less than 16 KB free every attempt fails anyway ("Allocation failed",
+    // "could not spawn core-1 art task") and each one stalls the dial.
+    if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < ART_MIN_FREE_HEAP)
     {
-        // The small CDN copy is preferred, but this device does fail to
-        // resolve the CDN host now and then ("Connection failed, sock < 0").
-        // HA's own proxy lives on the LAN, so it always works - just bigger.
-        ESP_LOGW(ART_TAG, "cdn cover failed, falling back to the HA proxy");
-        drew = ALBUM_ART::draw_via_app_cpu(_data.hal->canvas, _page().base_url,
-                                           _page().token, _data.entity_picture_local);
+        _data.art_retry_after_ms = millis() + 2000;
+        return false;
     }
+
+    const bool have_proxy = !_data.entity_picture_local.empty() &&
+                            _data.entity_picture_local != _data.entity_picture;
+    const int stages = have_proxy ? 3 : 2;
+    if (_data.art_stage >= stages)
+    {
+        _data.art_stage = 0;
+    }
+
+    const int used_stage = _data.art_stage;
+    const std::string& url = (used_stage == 2) ? _data.entity_picture_local
+                                              : _data.entity_picture;
+    const bool small = used_stage == 1;
+    const bool drew = ALBUM_ART::draw_via_app_cpu(_data.hal->canvas, _page().base_url,
+                                                  _page().token, url, small);
     if (drew)
     {
         _data.hal->canvas->fillRectAlpha(0, 0, 240, 240, ALBUM_ART_DARKEN_ALPHA, TFT_BLACK);
+        // The previous cover stays on the canvas until this point, so a track
+        // change never flashes the theme colour.
         _data.has_album_art = true;
         _data.art_key = key;
-        ESP_LOGI(ART_TAG, "album art rendered");
+        _data.art_stage = 0;
+        _data.art_fail_count = 0;
+        ESP_LOGI(ART_TAG, "album art rendered (source %d)", used_stage);
         return true;
     }
 
-    ESP_LOGW(ART_TAG, "album-art JPEG decode failed");
+    // Advance to the next source instead of retrying the same one immediately:
+    // the full rendition often gets cut on this link, the small one usually
+    // makes it, and the LAN proxy is the last resort.
+    ++_data.art_stage;
+    if (_data.art_stage < stages)
+    {
+        _data.art_retry_after_ms = millis() + ART_RETRY_NEXT_SOURCE_MS;
+        return false;
+    }
+
+    _data.art_stage = 0;
     ++_data.art_fail_count;
     if (_data.art_fail_count >= ART_MAX_FAILURES_PER_TRACK)
     {
-        // Stop hammering: keep the placeholder and wait for a new track.
-        ESP_LOGW(ART_TAG, "giving up on this cover after %d attempts",
-                 _data.art_fail_count);
+        // Give up for this track and keep whatever is on screen.
         _data.art_key = key;
+        ESP_LOGW(ART_TAG, "giving up on this cover after %d rounds",
+                 _data.art_fail_count);
     }
     else
     {
         _data.art_retry_after_ms = millis() + ART_RETRY_BACKOFF_MS;
-        _data.art_key.clear();
     }
-    return true;
+    return false;
 }
 
 bool AppSonos::_refresh_album_art_snapshot()
@@ -519,6 +547,7 @@ void AppSonos::onCreate()
     _data.art_key.clear();
     _data.has_album_art = false;
     _data.art_fail_count = 0;
+    _data.art_stage = 0;
     _data.art_retry_after_ms = 0;
     _data.marquee_offset_px = 0;
     _data.last_marquee_render_ms = 0;

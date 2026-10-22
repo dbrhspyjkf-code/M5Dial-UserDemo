@@ -441,7 +441,8 @@ class ReachyDialContractTests(unittest.TestCase):
         self.assertIn("rewritable_cdn", app)
         # Small CDN copy first, HA LAN proxy as the fallback: this device
         # intermittently fails to resolve the CDN host.
-        self.assertIn("falling back to the HA proxy", app)
+        self.assertIn("art_stage", app_h)
+        self.assertIn("ART_MIN_FREE_HEAP", app)
         # A failing cover must back off instead of retrying every poll (that
         # starved the encoder and made the dial feel dead).
         self.assertIn("art_retry_after_ms", app_h)

@@ -34,7 +34,8 @@ namespace ALBUM_ART
         public:
             ~Stream() override { close(); }
 
-            bool begin(const char* base_url, const char* token, const std::string& picture_path)
+            bool begin(const char* base_url, const char* token, const std::string& picture_path,
+                       bool small = false)
             {
                 close();
                 if (picture_path.empty())
@@ -100,7 +101,7 @@ namespace ALBUM_ART
                         // R240 answers 404, so take R300 and let the affine
                         // scaler pull it down to 240.
                         picture.replace(pos, length,
-                                        STAGE_FITS_QQ300 ? "R300x300" : "R150x150");
+                                        (small || !STAGE_FITS_QQ300) ? "R150x150" : "R300x300");
                         pos += 8;
                     }
                 }
@@ -129,9 +130,10 @@ namespace ALBUM_ART
                                          kSuffix) == 0)
                         {
                             picture.erase(slash + 1);
-                            // 240 matches the canvas 1:1, so nothing is
-                            // upscaled: the old 150x150 looked soft.
-                            picture += "240x240bb.jpg";
+                            // 240 matches the canvas 1:1 (sharp, ~21 KB);
+                            // the 150 rendition (~8-10 KB) is the retry for a
+                            // link that keeps dropping the bigger payload.
+                            picture += small ? "150x150bb.jpg" : "240x240bb.jpg";
                         }
                     }
 
@@ -157,9 +159,10 @@ namespace ALBUM_ART
                     return false;
                 }
 
+                ESP_LOGI(TAG, "cover url: %s", _url);
                 esp_http_client_config_t config = {};
                 config.url = _url;
-                config.timeout_ms = 5000;
+                config.timeout_ms = 1500;
                 config.crt_bundle_attach = esp_crt_bundle_attach;
                 config.buffer_size = 2048;
                 config.buffer_size_tx = 512;
@@ -317,7 +320,7 @@ namespace ALBUM_ART
         // AGENT_HANDOFF). Run the whole cover fetch + JPEG decode on
         // APP_CPU (core 1), where interrupt allocation still succeeds.
         constexpr BaseType_t ART_APP_CPU = 1;
-        constexpr uint32_t ART_TASK_STACK = 7168;
+        constexpr uint32_t ART_TASK_STACK = 6144;
 
         // The firmware runs without PSRAM: everything shares ~300 KB of
         // internal DRAM with WiFi, and the runtime heap fragments down to
@@ -351,6 +354,7 @@ namespace ALBUM_ART
             const char* token;
             const std::string* picture_path;
             TaskHandle_t caller;
+            bool small;
             bool ok;
         };
 
@@ -361,7 +365,7 @@ namespace ALBUM_ART
             bool ok = false;
             {
                 Stream stream;
-                if (!stream.begin(job->base_url, job->token, *job->picture_path))
+                if (!stream.begin(job->base_url, job->token, *job->picture_path, job->small))
                 {
                     return false;
                 }
@@ -488,14 +492,10 @@ namespace ALBUM_ART
             // attempt succeeds (verified 2026-10-22: attempt 1 -> -1 at
             // t+0.5s, attempt 2 -> "album art rendered" at t+3s). Retrying
             // inside the task turns that 3 s blank into ~150 ms.
-            for (int attempt = 0; attempt < 2 && !job->ok; ++attempt)
-            {
-                if (attempt > 0)
-                {
-                    vTaskDelay(pdMS_TO_TICKS(150));
-                }
-                job->ok = fetch_draw_once(job);
-            }
+            // One attempt per call: each attempt can stall for `timeout_ms`,
+            // and the app now cycles through renditions across polls instead
+            // of burning three timeouts back to back (2026-10-22).
+            job->ok = fetch_draw_once(job);
             if (!job->ok)
             {
                 ESP_LOGW("album_art", "artwork unavailable after retry");
@@ -520,6 +520,24 @@ namespace ALBUM_ART
      *
      * @return bytes reserved, 0 if even the smallest block failed.
      */
+    /**
+     * @brief The static cover staging buffer, exposed so the player GUI can
+     * reuse it as its region-restore scratch space.
+     *
+     * The two uses never overlap: staging is only written while a cover is
+     * being fetched (the caller blocks in draw_via_app_cpu), and the restore
+     * buffer is only used while rendering a frame. Sharing them saves the
+     * player 12.9 KB of heap, which this device cannot reliably allocate
+     * after fragmentation (2026-10-22).
+     */
+    inline uint8_t* staging_buffer(size_t* bytes)
+    {
+        size_t capacity = 0;
+        uint8_t* buffer = detail::staging(&capacity);
+        *bytes = capacity;
+        return buffer;
+    }
+
     inline size_t reserve_staging()
     {
         // Storage is static now; this only reports it (kept so the boot log
@@ -530,10 +548,11 @@ namespace ALBUM_ART
     }
 
     inline bool draw_via_app_cpu(lgfx::LGFXBase* gfx, const char* base_url,
-                                 const char* token, const std::string& picture_path)
+                                 const char* token, const std::string& picture_path,
+                                 bool small = false)
     {
         detail::FetchDrawJob job{gfx, base_url, token, &picture_path,
-                                 xTaskGetCurrentTaskHandle(), false};
+                                 xTaskGetCurrentTaskHandle(), small, false};
         if (xTaskCreatePinnedToCore(detail::fetch_draw_task, "album_art",
                                     detail::ART_TASK_STACK, &job, 5, nullptr,
                                     detail::ART_APP_CPU) != pdPASS)

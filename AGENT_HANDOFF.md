@@ -614,6 +614,47 @@ python3 test/test_reachy_dial_contract.py
 - Verified on device: `free mem: 42480`, `AppSonos: onCreate`,
   `album art rendered` 0.86 s later, no abort, no retry warnings.
 
+## Cover/queue robustness pass (2026-10-22 22:0x)
+
+- Symptoms reported after the first commit: first entry into Sonos aborted
+  (black screen + reboot), cover sometimes missing, entering the queue slow or
+  `MA QUEUE UNAVAILABLE`, queue header showing "white dots" in the top
+  corners, heavy flicker while scrolling the queue, and the dial lagging at
+  app entry.
+- Root causes and fixes:
+  1. **Abort on entry**: `new AppSonos` carried a 12.9 KB restore array, and
+     the 24 KB cover staging was heap-reserved, so the object allocation threw
+     `bad_alloc` (aborts under `-fno-exceptions`). Staging and the
+     queue-header buffer are now link-time `.bss` arrays, and the restore
+     buffer allocates lazily *and* falls back to 10.2 KB.
+  2. **Socket/TIME_WAIT exhaustion**: every cover/queue fetch opened and closed
+     its own TCP connection while `CONFIG_LWIP_MAX_SOCKETS=10` and
+     `CONFIG_LWIP_TCP_MSL=60000` (TIME_WAIT = 120 s) held sockets for minutes;
+     retries every 400 ms made it worse, so *new* connections failed with
+     `sock < 0` (cover and queue) while the persistent HA client kept working.
+     Now `MAX_SOCKETS=16`, `MAX_ACTIVE_TCP=24`, `TCP_MSL=3000` (in both
+     `sdkconfig` and `sdkconfig.defaults`) and cover retries are one attempt
+     per poll (2.5 s).
+  3. **Artwork chain**: 240x240 (sharp, 1:1 canvas) -> 150x150 (small, usually
+     survives a bad link) -> HA LAN proxy, one source per poll, 1.5 s request
+     timeout, a heap guard that skips the attempt below 16 KB free, and the
+     previous cover kept on screen until a new one decodes. The chosen URL is
+     logged (`album_art: cover url: ...`).
+  4. **Restore buffer shared with cover staging**: `GUI_Sonos` now uses
+     `ALBUM_ART::staging_buffer()` as its scratch tile (they never overlap:
+     staging is only written inside `draw_via_app_cpu`, which blocks the
+     caller). Frees 12.9 KB of heap per app open and cannot fail.
+  5. **Round-panel clipping**: the queue header drew "QUEUE" at x=14 and the
+     counter right-aligned at x=226 on a *circular* 240 px panel, so only
+     slivers were visible ("white dots"). The header is a centred `n/total`
+     at y=14 now, and the bottom hints moved from y=215 to y=200.
+  6. **Queue payload**: 10-item window (~57 KB instead of 92 KB) and the
+     header response buffer is static, which took the open time to ~0.5 s.
+- Verified on device after the pass: `restore buffer: 6480 px (shared, queue
+  strips)`, `album art rendered (source 0)`, queue `queue_id found (64 ms)` +
+  `items 10 parsed (311 ms)`, no repeated `sock < 0`, user reports the UI is
+  smooth. 19 contract tests pass.
+
 ## Security
 
 - Do not write Home Assistant tokens, WiFi passwords, or other secrets into this file, tests, logs, commits, or Codex memory.

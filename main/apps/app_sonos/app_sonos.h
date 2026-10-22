@@ -76,6 +76,9 @@ namespace MOONCAKE
                    encoder/touch so the dial looked dead. */
                 uint32_t art_retry_after_ms = 0;
                 int art_fail_count = 0;
+                /* 0 = full rendition, 1 = small rendition, 2 = LAN proxy.
+                   One source per poll keeps a bad link from stalling the UI. */
+                int art_stage = 0;
                 bool controls_visible = false;
                 bool alt_source_active = false;
                 HA_CLIENT::MusicAssistantQueueResult queue;
