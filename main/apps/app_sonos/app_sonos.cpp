@@ -192,7 +192,9 @@ void AppSonos::onSetup()
     _data.hal = static_cast<HAL::HAL*>(getUserData());
     _data.state = State::CONNECTING;
     _data.view = View::NOW_PLAYING;
-    _data.page = SONOS::Page::SONOS;
+    // 2026-11-12: HOMEPOD opens first by default - play_music 的高频出口
+    // (起居室 HomePod)在这页; 客厅 Sonos 多日不开机, 翻页双击随时可到。
+    _data.page = SONOS::Page::HOMEPOD;
     _data.alt_source_active = false;
     _data.error_message.clear();
     _data.queue_message.clear();
@@ -596,7 +598,7 @@ void AppSonos::onCreate()
     _log("onCreate");
     _data.state = State::CONNECTING;
     _data.view = View::NOW_PLAYING;
-    _data.page = SONOS::Page::SONOS;
+    _data.page = SONOS::Page::HOMEPOD;   // 默认页 = HOMEPOD (2026-11-12)
     _data.alt_source_active = false;
     _gui.setTabs(PAGE_CFGS[0].label, PAGE_CFGS[1].label,
                  static_cast<int>(_data.page));

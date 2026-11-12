@@ -53,7 +53,7 @@ namespace MOONCAKE
                 HAL::HAL* hal = nullptr;
                 State state = State::CONNECTING;
                 View view = View::NOW_PLAYING;
-                Page page = Page::SONOS;
+                Page page = Page::HOMEPOD;   /* 默认页 (2026-11-12): play_music 高频出口 */
                 std::string error_message;
                 std::string queue_message;
                 std::string media_state;
