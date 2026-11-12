@@ -67,12 +67,11 @@ namespace
 #else
             "",
 #endif
-            // The HomePod is AirPlay-2-only and MA's airplay provider cannot
-            // deliver audio to it (verified 2026-10-22: MA reports playing,
-            // the device never receives the stream). Its MA queue therefore
-            // only produces silence, so the page keeps the HomePod's own
-            // player and shows a hint instead of a dead list.
-            false,
+            // 2026-11-12: MA nightly delivers real audio to the HomePod again
+            // (Sendspin/AirPlay2 bridge), so the pod's MA queue is live and
+            // browsable; qi_ju_shi_2 remains the source for external casts.
+            // (10-22 had this false: the RAOP/AirPlay1 era queue was silent.)
+            true,
             ""
         },
     };
@@ -85,6 +84,20 @@ namespace
     constexpr const char* MA_TOKEN = "";
     constexpr bool MA_API_READY = false;
 #endif
+#if defined(SONOS_LYRICS_URL)
+    constexpr const char* LYRICS_URL = SONOS_LYRICS_URL;
+    constexpr bool LYRICS_READY = true;
+#else
+    constexpr const char* LYRICS_URL = "";
+    constexpr bool LYRICS_READY = false;
+#endif
+    /* Tapping the title/artist rows toggles the lyrics view. The band sits
+       between the playback-button band (y 98..142) and the status region
+       (y 202+). */
+    constexpr int LYRICS_BAND_TOP = 143;
+    constexpr int LYRICS_BAND_BOTTOM = 201;
+    /* Lyrics line lookups are cheap; 500 ms matches the progress cadence. */
+    constexpr uint32_t LYRICS_CHECK_MS = 500;
     static const char* ART_TAG = "sonos_art";
 
     /* States where HA/MA is really reporting playback. Anything else
@@ -175,6 +188,7 @@ void AppSonos::onSetup()
     // Reset field-by-field. Data_t embeds the ~5.6 KB queue snapshot; a
     // braced temporary of the whole struct overflows the 8 KB main task
     // stack (verified: entering Sonos restarted the device).
+    LYRICS::configure(LYRICS_URL);
     _data.hal = static_cast<HAL::HAL*>(getUserData());
     _data.state = State::CONNECTING;
     _data.view = View::NOW_PLAYING;
@@ -209,6 +223,9 @@ void AppSonos::onSetup()
     _data.volume_up_intent = false;
     _data.external_input = false;
     _data.last_volume_change_ms = 0;
+    _data.lyrics_index = -1;
+    _data.lyrics_state = LYRICS::State::IDLE;
+    _data.last_lyrics_check_ms = 0;
 }
 
 const SONOS::PageCfg& AppSonos::_page() const
@@ -250,6 +267,9 @@ void AppSonos::_switch_page(int direction)
     _data.artist.clear();
     _data.entity_picture.clear();
     _data.entity_picture_local.clear();
+    _data.lyrics_index = -1;
+    _data.lyrics_state = LYRICS::State::IDLE;
+    _data.last_lyrics_check_ms = 0;
     _data.media_position = 0.0f;
     _data.media_duration = 0.0f;
     _data.media_position_updated_at.clear();
@@ -288,6 +308,8 @@ void AppSonos::_switch_page(int direction)
 
 void AppSonos::_refresh_state()
 {
+    const std::string previous_title = _data.title;
+    const std::string previous_artist = _data.artist;
     const PageCfg& cfg = _page();
     HA_CLIENT::MediaPlayerState media = HA_CLIENT::get_state(
         cfg.base_url, cfg.token, cfg.entity_id);
@@ -296,16 +318,23 @@ void AppSonos::_refresh_state()
     // Music Assistant, or MA vs a direct AirPlay target). Follow whichever
     // entity is actually playing; the primary keeps priority when healthy.
     //
+    // 2026-11-12 (HomePod): primary qi_ju_shi_2 sees external AirPlay casts,
+    // alt qi_ju_shi sees MA playback. A held-but-paused external session
+    // must NOT mask an actually playing MA queue, so a *playing* alt wins
+    // over a merely paused primary; otherwise primary keeps priority.
+    //
     // Idle is a normal state, not a failure: with nothing playing the entity
     // keeps reporting the last track and "idle". Accepting only
     // playing/paused used to leave media.ok false, which the app reported as
     // "HOME ASSISTANT OFFLINE" after three polls and then refused to leave.
     _data.alt_source_active = false;
-    if (cfg.alt_entity_id[0] != '\0' && !is_playback_state(media.state, media.ok))
+    if (cfg.alt_entity_id[0] != '\0' && media.state != "playing")
     {
         const HA_CLIENT::MediaPlayerState alt_state = HA_CLIENT::get_state(
             cfg.base_url, cfg.token, cfg.alt_entity_id);
-        if (is_playback_state(alt_state.state, alt_state.ok) ||
+        const bool alt_playback = is_playback_state(alt_state.state, alt_state.ok);
+        if ((alt_state.state == "playing") ||
+            (!is_playback_state(media.state, media.ok) && alt_playback) ||
             (!media.ok && alt_state.ok))
         {
             media = alt_state;
@@ -380,6 +409,16 @@ void AppSonos::_refresh_state()
     {
         _data.volume = media.volume;
     }
+
+    // A new track (page entry counts: the previous page's metadata was
+    // cleared) asks the lyrics module for the next LRC. The module
+    // deduplicates per artist|title, so repeated state re-reads are free.
+    if (!_data.external_input && !_data.title.empty() &&
+        (_data.title != previous_title || _data.artist != previous_artist))
+    {
+        LYRICS::request(_data.title, _data.artist,
+                        static_cast<int>(_data.media_duration + 0.5f));
+    }
 }
 
 const char* AppSonos::_control_entity_id() const
@@ -390,6 +429,16 @@ const char* AppSonos::_control_entity_id() const
         return cfg.alt_entity_id;
     }
     return cfg.entity_id;
+}
+
+const char* AppSonos::_queue_entity_id() const
+{
+    /* The MA queue lives on exactly one entity per page. Sonos: the primary
+       IS the MA player. HomePod: the MA player is the ALT (qi_ju_shi); the
+       primary (qi_ju_shi_2) only mirrors external AirPlay sessions and has
+       no queue of its own. */
+    const PageCfg& cfg = _page();
+    return cfg.alt_entity_id[0] != '\0' ? cfg.alt_entity_id : cfg.entity_id;
 }
 
 bool AppSonos::_refresh_album_art()
@@ -420,6 +469,17 @@ bool AppSonos::_refresh_album_art()
     if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < ART_MIN_FREE_HEAP)
     {
         _data.art_retry_after_ms = millis() + 2000;
+        // Rate-limited visibility: a silently closed gate looks identical to
+        // "cover broken" from the outside (2026-11-12: zero art logs for
+        // minutes while the page sat on a cover-less player).
+        static uint32_t last_heap_skip_log_ms = 0;
+        if (millis() - last_heap_skip_log_ms > 10000)
+        {
+            last_heap_skip_log_ms = millis();
+            ESP_LOGW(ART_TAG, "art skipped: internal heap %u < %u",
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                     (unsigned)ART_MIN_FREE_HEAP);
+        }
         return false;
     }
 
@@ -554,6 +614,9 @@ void AppSonos::onCreate()
     _data.controls_visible = false;
     _data.controls_visible_until_ms = 0;
     _data.volume_display_until_ms = 0;
+    _data.lyrics_index = -1;
+    _data.lyrics_state = LYRICS::State::IDLE;
+    _data.last_lyrics_check_ms = 0;
     _render();
 
     if (!WIFI_CONNECT::connect(SONOS_WIFI_SSID, SONOS_WIFI_PASSWORD, 4000))
@@ -612,8 +675,10 @@ void AppSonos::_open_queue()
     }
 
     // Step 1 (HA): queue header - queue_id, current_index, total count.
+    // (Queue owner entity, not the display entity: the HomePod page shows
+    // external casts from qi_ju_shi_2 but browses the MA queue on qi_ju_shi.)
     const bool header_ok = HA_CLIENT::get_music_assistant_queue(
-        _page().base_url, _page().token, _page().entity_id, _data.queue);
+        _page().base_url, _page().token, _queue_entity_id(), _data.queue);
     if (!header_ok)
     {
         _data.view = View::QUEUE_ERROR;
@@ -675,6 +740,65 @@ void AppSonos::_close_queue()
     _render();
 }
 
+void AppSonos::_open_lyrics()
+{
+    if (!LYRICS_READY || _data.state != State::POLLING ||
+        _data.view != View::NOW_PLAYING || _data.title.empty() || _data.external_input)
+    {
+        return;
+    }
+
+    // Covers the case where the poll-time request was skipped (low heap):
+    // a repeated ask is a no-op once the module has this track.
+    LYRICS::request(_data.title, _data.artist,
+                    static_cast<int>(_data.media_duration + 0.5f));
+    _data.view = View::LYRICS;
+    _data.lyrics_index = -1;
+    _data.lyrics_state = LYRICS::state();
+    _data.last_lyrics_check_ms = 0;
+    _data.controls_visible = false;
+    _data.controls_visible_until_ms = 0;
+    ESP_LOGI(_tag, "lyrics view open (module state %d, pos %.1fs, dur %.1fs)",
+             static_cast<int>(_data.lyrics_state), _current_position(),
+             _data.media_duration);
+    _render();
+}
+
+void AppSonos::_close_lyrics()
+{
+    if (_data.view != View::LYRICS)
+    {
+        return;
+    }
+
+    _data.view = View::NOW_PLAYING;
+    _data.lyrics_index = -1;
+    _data.lyrics_state = LYRICS::State::IDLE;
+    _render();
+}
+
+void AppSonos::_handle_lyrics()
+{
+    if (_data.state != State::POLLING || _data.view != View::LYRICS ||
+        millis() - _data.last_lyrics_check_ms < LYRICS_CHECK_MS)
+    {
+        return;
+    }
+    _data.last_lyrics_check_ms = millis();
+
+    const LYRICS::State state = LYRICS::state();
+    const int index = state == LYRICS::State::READY
+        ? LYRICS::index_for_position(_current_position())
+        : -1;
+    if (index == _data.lyrics_index && state == _data.lyrics_state)
+    {
+        return;
+    }
+    _data.lyrics_state = state;
+    _data.lyrics_index = index;
+    _render();
+}
+
 void AppSonos::_play_selected_queue_item()
 {
     if (_data.view != View::QUEUE || _data.queue.item_count == 0 ||
@@ -692,7 +816,7 @@ void AppSonos::_play_selected_queue_item()
     if (!played)
     {
         played = HA_CLIENT::play_music_assistant_item(
-            _page().base_url, _page().token, _page().entity_id, item.uri);
+            _page().base_url, _page().token, _queue_entity_id(), item.uri);
     }
     if (!played)
     {
@@ -797,7 +921,7 @@ void AppSonos::_handle_encoder()
         return;
     }
 
-    if (_data.view != View::NOW_PLAYING)
+    if (_data.view != View::NOW_PLAYING && _data.view != View::LYRICS)
     {
         return;
     }
@@ -816,7 +940,16 @@ void AppSonos::_handle_encoder()
     _data.volume_dirty = true;
     _data.last_volume_change_ms = millis();
     _data.volume_display_until_ms = millis() + VOLUME_DISPLAY_MS;
-    _render(false);
+    // The lyrics view has no partial-render path; its full render only runs
+    // on line changes and volume ticks, so it stays cheap enough here.
+    if (_data.view == View::LYRICS)
+    {
+        _render();
+    }
+    else
+    {
+        _render(false);
+    }
 }
 
 bool AppSonos::_push_volume()
@@ -913,6 +1046,10 @@ void AppSonos::_handle_volume_indicator_timeout()
     {
         _render(false);
     }
+    else if (_data.view == View::LYRICS)
+    {
+        _render();
+    }
 }
 
 void AppSonos::_handle_controls_timeout()
@@ -994,7 +1131,7 @@ void AppSonos::_handle_touch()
     // roughly VOLUME_STEP per half swipe distance.
     if (vertical_swipe)
     {
-        if (_data.view != View::NOW_PLAYING)
+        if (_data.view != View::NOW_PLAYING && _data.view != View::LYRICS)
         {
             return;
         }
@@ -1010,7 +1147,14 @@ void AppSonos::_handle_touch()
         _data.volume_dirty = true;
         _data.last_volume_change_ms = millis();
         _data.volume_display_until_ms = millis() + VOLUME_DISPLAY_MS;
-        _render(false);
+        if (_data.view == View::LYRICS)
+        {
+            _render();
+        }
+        else
+        {
+            _render(false);
+        }
         return;
     }
 
@@ -1021,8 +1165,24 @@ void AppSonos::_handle_touch()
         _play_selected_queue_item();
         return;
     }
+    // Any stationary tap on the lyrics page goes back to the player (a
+    // rightward swipe does the same via the queue branch above).
+    if (_data.view == View::LYRICS)
+    {
+        _close_lyrics();
+        return;
+    }
     if (_data.view != View::NOW_PLAYING)
     {
+        return;
+    }
+
+    // The title/artist rows are the lyrics affordance: they toggle the
+    // lyrics view whether or not the controls are up. Without lyrics
+    // configured the band keeps the old show/hide-controls behaviour.
+    if (LYRICS_READY && start_y >= LYRICS_BAND_TOP && start_y <= LYRICS_BAND_BOTTOM)
+    {
+        _open_lyrics();
         return;
     }
 
@@ -1083,8 +1243,10 @@ void AppSonos::_handle_touch()
 void AppSonos::_handle_poll()
 {
     const bool recovering = _data.state == State::ERROR;
+    // LYRICS keeps polling: a track change while reading must refresh the
+    // lines (the cover refresh skips itself on non-player views).
     if ((_data.state != State::POLLING && !recovering) ||
-        _data.view != View::NOW_PLAYING ||
+        (_data.view != View::NOW_PLAYING && _data.view != View::LYRICS) ||
         millis() - _data.last_poll_ms < POLL_MS)
     {
         return;
@@ -1103,6 +1265,12 @@ void AppSonos::_handle_poll()
         _data.state = State::POLLING;
         _data.poll_fail_count = 0;
         _data.last_marquee_render_ms = millis();
+        // The status screen painted over the panel, and the lyrics view has
+        // no cover underneath: land back on the player view.
+        _data.view = View::NOW_PLAYING;
+        _data.lyrics_index = -1;
+        _data.has_album_art = false;
+        _data.art_key.clear();
         // The status screen painted over the cover canvas, so force a reload
         // instead of keeping has_album_art for pixels that no longer exist.
         _data.has_album_art = false;
@@ -1131,6 +1299,13 @@ void AppSonos::_handle_poll()
                                   old_external != _data.external_input;
     if (metadata_changed)
     {
+        if (_data.view == View::LYRICS)
+        {
+            // Drop the previous track's lines at once; the next lyrics tick
+            // flips the view to LOADING/READY for the new one.
+            _data.lyrics_index = -1;
+            _data.lyrics_state = LYRICS::state();
+        }
         _render();
     }
 
@@ -1172,7 +1347,8 @@ void AppSonos::_handle_title_marquee()
 
 void AppSonos::_handle_progress()
 {
-    if (_data.state != State::POLLING || _data.view != View::NOW_PLAYING ||
+    if (_data.state != State::POLLING ||
+        (_data.view != View::NOW_PLAYING && _data.view != View::LYRICS) ||
         _data.media_state != "playing" ||
         _data.media_duration <= 0.0f ||
         millis() - _data.last_progress_render_ms < PROGRESS_REFRESH_MS)
@@ -1180,7 +1356,15 @@ void AppSonos::_handle_progress()
         return;
     }
     _data.last_progress_render_ms = millis();
-    _render(false);
+    if (_data.view == View::LYRICS)
+    {
+        // Ring-only partial update; the lyrics text repaints on line change.
+        _gui.renderLyricsRing(_current_position(), _data.media_duration);
+    }
+    else
+    {
+        _render(false);
+    }
 }
 
 void AppSonos::_render(bool full_frame)
@@ -1216,6 +1400,23 @@ void AppSonos::_render(bool full_frame)
     const float position_seconds = _current_position();
     const bool show_volume = _data.volume_display_until_ms != 0 &&
                              static_cast<int32_t>(millis() - _data.volume_display_until_ms) < 0;
+    if (_data.view == View::LYRICS)
+    {
+        std::string previous_line;
+        std::string current_line;
+        std::string next_line;
+        if (_data.lyrics_index >= 0)
+        {
+            LYRICS::line(_data.lyrics_index - 1, previous_line);
+            LYRICS::line(_data.lyrics_index, current_line);
+            LYRICS::line(_data.lyrics_index + 1, next_line);
+        }
+        _gui.renderLyrics(_data.title, previous_line, current_line, next_line,
+                          _data.lyrics_state, volume_percent, show_volume,
+                          _data.muted, _data.external_input, position_seconds,
+                          _data.external_input ? 0.0f : _data.media_duration);
+        return;
+    }
     if (full_frame)
     {
         _gui.renderPlayingWithOverlay(_data.title, _data.artist, _data.has_album_art,
@@ -1254,10 +1455,14 @@ void AppSonos::onRunning()
     _handle_title_marquee();
     _handle_queue_anim();
     _handle_progress();
+    _handle_lyrics();
 }
 
 void AppSonos::onDestroy()
 {
     _log("onDestroy");
+    // Stand the lyrics fetch down first (bounded ~200 ms wait) so its
+    // transient buffers do not trip the launcher's exit leak check.
+    LYRICS::reset();
     _data.hal->canvas->setTextSize(1);
 }

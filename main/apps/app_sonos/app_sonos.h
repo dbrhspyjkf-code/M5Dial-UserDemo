@@ -12,6 +12,7 @@
 #include "../app.h"
 #include "../../hal/hal.h"
 #include "../utilities/ha_client/ha_client.h"
+#include "../utilities/lyrics/lyrics.h"
 #include "gui/gui_sonos.h"
 #include "sonos_config.h"
 #include <string>
@@ -23,7 +24,9 @@ namespace MOONCAKE
         namespace SONOS
         {
             enum class State { CONNECTING, POLLING, ERROR };
-            enum class View { NOW_PLAYING, QUEUE_LOADING, QUEUE, QUEUE_ERROR };
+            /* LYRICS: full-screen synced lyrics for the current track
+               (tapping the title/artist band toggles it). */
+            enum class View { NOW_PLAYING, LYRICS, QUEUE_LOADING, QUEUE, QUEUE_ERROR };
             /* One app, two speakers: the dial flips between these pages, like
                the Sonos/HomePod tabs of the ai-passport player. */
             enum class Page { SONOS = 0, HOMEPOD = 1 };
@@ -95,6 +98,11 @@ namespace MOONCAKE
                    rendered as a track (see _reclaim_queue). */
                 bool external_input = false;
                 uint32_t last_volume_change_ms = 0;
+                /* Synced lyrics (view + tick bookkeeping; the line data
+                   itself lives in the LYRICS module). */
+                int lyrics_index = -1;
+                LYRICS::State lyrics_state = LYRICS::State::IDLE;
+                uint32_t last_lyrics_check_ms = 0;
             };
         }
 
@@ -107,6 +115,7 @@ namespace MOONCAKE
                 const SONOS::PageCfg& _page() const;
                 void _switch_page(int direction);
                 const char* _control_entity_id() const;
+                const char* _queue_entity_id() const;
                 bool _push_volume();
                 bool _reclaim_queue();
                 bool _refresh_album_art();
@@ -117,6 +126,9 @@ namespace MOONCAKE
                 void _handle_touch();
                 void _open_queue();
                 void _close_queue();
+                void _open_lyrics();
+                void _close_lyrics();
+                void _handle_lyrics();
                 void _play_selected_queue_item();
                 void _handle_poll();
                 void _handle_volume_debounce();
