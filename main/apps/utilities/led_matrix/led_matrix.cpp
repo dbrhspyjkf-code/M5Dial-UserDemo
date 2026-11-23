@@ -38,7 +38,6 @@ static constexpr int Y_OFF    = 0;                   /* (8-7)/2 顶部对齐, Ta
 
 /* ── 状态输入 (跨线程) ─────────────────────────────────────────────── */
 static std::atomic<bool> s_stock_active{false};
-static std::atomic<int>  s_unread{0};
 static std::atomic<bool> s_screensaver{false};
 static std::atomic<bool> s_glm_valid{false};
 static std::atomic<int>  s_glm_pct{0};          /* 5h 窗口剩余百分比 */
@@ -63,23 +62,20 @@ static bool s_strips_up = false;
 static SemaphoreHandle_t s_standdown_ack = nullptr;
 
 /* ── 渲染状态 (仅 notifier 任务访问) ───────────────────────────────── */
-enum class Mode { OFF, STOCK, EMAIL, IDLE };
+enum class Mode { OFF, STOCK, IDLE };
 static Mode     s_mode = Mode::OFF;
 static int      s_stock_idx = 0;
 static int      s_seg_state = 0;      /* IDLE 轮播段号 0-7: 偶数=内容(GLM/RT/时间/日期), 奇数=黑屏间隔 */
 /* 段内帧计数: 滚动位置由它驱动 (每 N 帧推进 1px), 而非 wall-clock.
  * 之前用 seg_t / ms_per_px 算位置, 帧周期 (33~38ms 波动) 与滚动速度不成
- * 整数倍时, 像素步进间隔在 1~2 帧间交替 (STOCK 50ms/px 抖得最厉害;
- * EMAIL 150ms/px 每帧画面几乎不变所以看不出) — 即用户反馈的"闪烁".
- * 帧驱动后步进严格均匀, 对帧率波动也不敏感. */
+ * 整数倍时, 像素步进间隔在 1~2 帧间交替 (STOCK 50ms/px 抖得最厉害) —
+ * 即用户反馈的"闪烁". 帧驱动后步进严格均匀, 对帧率波动也不敏感. */
 static int64_t  s_seg_frames = 0;
 
 /* ── 节奏常量 (全部取自 Tab5) ──────────────────────────────────────── */
 /* 节奏常量: 帧数 @ ~30fps, 帧驱动 (见 s_seg_frames 注释) */
-static constexpr int STOCK_FRAMES_PER_PX      = 5;   /* 与 EMAIL 一致 (用户反馈: 快节奏仍闪) */
+static constexpr int STOCK_FRAMES_PER_PX      = 5;
 static constexpr int STOCK_PAUSE_FRAMES       = 30;  /* ~1s 黑屏 */
-static constexpr int EMAIL_BLINK_ON_FRAMES    = 30;  /* 邮件提示: 亮 ~1s (2026-09-26 改为图标+MAIL 静止闪烁, 不再滚动) */
-static constexpr int EMAIL_BLINK_OFF_FRAMES   = 30;  /* 灭 ~1s */
 static constexpr int IDLE_HOLD_FRAMES         = 200; /* ~7s 静止段时长 */
 static constexpr int IDLE_PAUSE_FRAMES        = 45;  /* ~1.5s 黑屏间隔 */
 
@@ -261,7 +257,6 @@ static Mode _resolve_mode()
     if (_is_night()) return Mode::OFF;
     if (s_stock_active.load())
         return _stock_count() > 0 ? Mode::STOCK : Mode::OFF;  /* 未取到数据先不亮 */
-    if (s_unread.load() > 0) return Mode::EMAIL;
     if (s_screensaver.load()) return Mode::IDLE;
     return Mode::OFF;
 }
@@ -275,7 +270,7 @@ static void _render_stock()
 {
     /* 每帧只从共享数据里拿标量 + code 拷进栈缓冲 — 之前每帧拷整个
      * StockItem (两个 std::string → heap 分配), 帧内耗时波动是闪烁
-     * 嫌疑源之一; EMAIL 每帧零构造零分配, 观感稳定, 对齐它. */
+     * 嫌疑源之一. */
     char code[16] = "?";
     float price = 0, chg = 0;
     size_t n;
@@ -324,43 +319,6 @@ static void _render_stock()
         _draw_text(buf, x_start, r, g, b);
     }
     /* 滚完后的暂停段: 只清了缓冲, 屏幕熄灭 */
-    _refresh();
-}
-
-/* 邮件提示 (2026-09-26 重设计): 信封图标 + "MAIL", 蓝色,
- * 居中静止、亮灭各 ~1s 间歇闪烁 — 不再滚动.
- * 图标 8px + 间隔 2px + MAIL 23px = 33px ≤ 40px. */
-static void _render_email()
-{
-    /* 信封 8x7: 边框 + V 形盖 (bit7..bit0 = col0..col7) */
-    static const uint8_t ENV_ICON[7] = {
-        0xFF, /* 11111111 */
-        0xC3, /* 11000011 */
-        0xA5, /* 10100101 */
-        0x99, /* 10011001 */
-        0x81, /* 10000001 */
-        0x81, /* 10000001 */
-        0xFF, /* 11111111 */
-    };
-    constexpr int ICON_W = 8;
-    constexpr int GAP    = 2;
-    const char* MAIL_TXT = "MAIL";
-
-    const int total_w = ICON_W + GAP + _text_w(MAIL_TXT);   /* 33px */
-    const int x0 = (LED_MATRIX_W - total_w) / 2;
-
-    /* 亮灭交替: EMAIL 模式无段切换, s_seg_frames 单调递增作相位 */
-    const int64_t phase = s_seg_frames % (EMAIL_BLINK_ON_FRAMES + EMAIL_BLINK_OFF_FRAMES);
-
-    _clear_buf();
-    if (phase < EMAIL_BLINK_ON_FRAMES)
-    {
-        for (int row = 0; row < 7; row++)
-            for (int col = 0; col < ICON_W; col++)
-                if (ENV_ICON[row] & (0x80 >> col))
-                    _set_pixel_xy(x0 + col, Y_OFF + row, 0, 0, 255);
-        _draw_text(MAIL_TXT, x0 + ICON_W + GAP, 0, 0, 255);
-    }
     _refresh();
 }
 
@@ -486,7 +444,6 @@ static void _tick()
     switch (s_mode)
     {
         case Mode::STOCK: _render_stock(); break;
-        case Mode::EMAIL: _render_email(); break;
         case Mode::IDLE:  _render_idle();  break;
         default: break;
     }
@@ -561,11 +518,6 @@ void post_stocks(const std::vector<STOCK_CLIENT::StockItem>& items)
 void set_screensaver(bool on)
 {
     s_screensaver.store(on);
-}
-
-void set_unread(int n)
-{
-    s_unread.store(n);
 }
 
 void set_glm(bool valid, int pct_5h_remaining, long long reset_epoch_ms)

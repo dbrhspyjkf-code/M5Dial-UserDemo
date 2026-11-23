@@ -10,13 +10,11 @@
  *   2. STOCK app 打开               -> 股票 ticker: 每只一条
  *                                      "代码 现价 ±涨跌幅%", 涨=红/跌=绿/平=灰,
  *                                      滚完黑屏 1s 切下一只
- *   3. 未读邮件 > 0                  -> 蓝色 信封图标 + "MAIL",
- *                                      居中静止、亮灭各 ~1s 间歇闪烁
- *   4. Launcher 屏保 (待机)          -> 待机信息轮播 (2026-09-26):
+ *   3. Launcher 屏保 (待机)          -> 待机信息轮播 (2026-09-26):
  *                                      "GLM nn%" / "RT h:mm" / "HH:MM"
  *                                      / "MM-DD WD" 居中静止各 ~7s,
  *                                      段间黑屏间隔, 全部不滚动
- *   5. 其他 (正常使用中)             -> 全灭
+ *   4. 其他 (正常使用中)             -> 全灭
  *
  * 硬件说明:
  *   - M5Dial PORT A (Grove) 的两根信号线是 G13(SDA, 黄线) 和 G15(SCL, 白线).
@@ -65,9 +63,6 @@ namespace LED_MATRIX
 
     /** Launcher 屏保进入/退出时同步, 驱动待机 GLM 用量显示. */
     void set_screensaver(bool on);
-
-    /** 未读邮件总数 (launcher 后台 worker 每 2min 更新), >0 显示 NEW EMAIL. */
-    void set_unread(int n);
 
     /** GLM 5h 窗口用量 (launcher 后台 worker 每 5min 更新):
      *  valid=false 或 pct<0 表示无数据 (LED 显示 "GLM--");

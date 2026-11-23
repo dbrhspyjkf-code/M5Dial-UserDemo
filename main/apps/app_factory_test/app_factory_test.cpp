@@ -36,7 +36,6 @@ void FactoryTest::onCreate()
     _rfid_test();
     _io_test();
     // _wifi_test();
-    // _ble_test();
     _rtc_wakeup_test();
 }
 

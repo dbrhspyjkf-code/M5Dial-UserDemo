@@ -24,11 +24,35 @@
 #include "apps/utilities/ntp_sync/ntp_sync.h"
 #include "apps/utilities/led_matrix/led_matrix.h"
 #include "apps/utilities/album_art_stream/album_art_stream.h"
+#include "esp_system.h"
 
 #define delay(ms) vTaskDelay(pdMS_TO_TICKS(ms))
 
+/* Boot self-report: how did the PREVIOUS reset come in? ESP_RST_SW =
+   a designed reboot path (TP heal ladder 终端重启 / 长按旋钮 3s);
+   ESP_RST_PANIC = crash (需要抓串口回溯); brownout = 供电. */
+static void _log_reset_reason(void)
+{
+    esp_reset_reason_t r = esp_reset_reason();
+    switch (r)
+    {
+        case ESP_RST_SW:      ESP_LOGW("main", "reset reason: SW restart (designed reboot path)"); break;
+        case ESP_RST_PANIC:   ESP_LOGE("main", "reset reason: PANIC (crash - need serial backtrace)"); break;
+        case ESP_RST_TASK_WDT: ESP_LOGE("main", "reset reason: task WDT"); break;
+        case ESP_RST_INT_WDT: ESP_LOGE("main", "reset reason: interrupt WDT"); break;
+        case ESP_RST_WDT:     ESP_LOGW("main", "reset reason: other WDT"); break;
+        case ESP_RST_BROWNOUT: ESP_LOGE("main", "reset reason: BROWNOUT (power)"); break;
+        case ESP_RST_POWERON: ESP_LOGI("main", "reset reason: power-on"); break;
+        case ESP_RST_DEEPSLEEP: ESP_LOGI("main", "reset reason: deep-sleep wake"); break;
+        case ESP_RST_SDIO:    ESP_LOGI("main", "reset reason: SDIO"); break;
+        default:              ESP_LOGI("main", "reset reason: unknown (%d)", static_cast<int>(r)); break;
+    }
+}
+
 extern "C" void app_main(void)
 {
+    _log_reset_reason();
+
     HAL::HAL hal;
 
     /* Hardware init */
@@ -54,7 +78,7 @@ extern "C" void app_main(void)
     IR_BRIDGE::init();
     RFID_SERVICE::init(&hal);
 
-    /* PORT A 40x8 WS2812 灯阵通知器: STOCK ticker / NEW EMAIL / 待机时钟.
+    /* PORT A 40x8 WS2812 灯阵通知器: STOCK ticker / 待机时钟.
        懒初始化, 不需要显示时完全不动 RMT; 见 led_matrix.h 头注释. */
     LED_MATRIX::init();
 

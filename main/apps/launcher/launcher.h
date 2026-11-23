@@ -23,7 +23,6 @@
 #include "../app_set_brightness/app_set_brightness.h"
 #include "../app_wifi_scan/app_wifi_scan.h"
 #include "../app_more_menu/app_more_menu.h"
-#include "../app_ble_server/app_ble_server.h"
 #include "../app_timer/app_timer.h"
 #include "../app_sonos/app_sonos.h"
 #include "../utilities/weather_client/weather_client.h"
@@ -31,8 +30,6 @@
 #include "../utilities/indices_client/indices_client.h"
 #include "../utilities/stock_client/stock_client.h"
 #include "../utilities/market_client/market_client.h"
-#include "../utilities/email_client/email_client.h"
-#include "../app_ble_server/email_config.h"
 
 
 namespace MOONCAKE
@@ -58,10 +55,10 @@ namespace MOONCAKE
                 /* 多页屏保 (环形顺序 0→1→2→3→0): 0 = 时钟页,
                    1 = 股指页, 2 = 自选股页, 3 = 市场概览页 (后三者为
                    SONOS 切歌风格列表). 交互 (2026-10-14 下午需求):
-                   触摸左右滑动 = 切页; 旋钮 = 列表页内选择 (时钟页旋钮
-                   无操作); 按钮退出; 点按不再退出. 由 _screensaver_tick
-                   写, _screensaver_render 读, 两者都在 launcher 任务上,
-                   无需锁. */
+                   触摸左右滑动 = 切页; 旋钮 = 列表页内选择, 时钟页 =
+                   HomePod 音量调节 (2026-11-12 需求); 按钮退出; 点按
+                   不再退出. 由 _screensaver_tick 写, _screensaver_render
+                   读, 两者都在 launcher 任务上, 无需锁. */
                 int screensaver_page = 0;
                 static constexpr int SCREENSAVER_PAGES = 4;
                 /* 列表页选中行 (SONOS 风格中心固定列表的选中项);
@@ -75,8 +72,26 @@ namespace MOONCAKE
                    累加到满整挡才切页, 余数留到下次. */
                 int screensaver_encoder_pending = 0;
 
-                /* Screensaver data: weather (slow poll) + unread mail
-                   (faster poll, drives the mail icon) + GLM 5h quota
+                /* 屏保时钟页旋钮 = HomePod 音量 (2026-11-12 需求).
+                   语义照抄 AppSonos: 0.05 步进夹 [0,1], 400ms 防抖后由
+                   worker 推送 (静音时上旋先解除静音 - 静音扬声器会吞掉
+                   volume_set). 网络一律在 _data_worker_task 上 (见下方
+                   weak-WiFi 警告), 这里只是 tick 与 worker 之间的信箱,
+                   跨任务字段走 _data_lock, 惯例同 weather. */
+                volatile bool volume_fetch_pending = false;   /* tick 置位, worker 取值后清除 */
+                float ha_volume = -1.0f;                      /* HA 实际音量, -1 = 未知 (取值失败/未取过) */
+                bool ha_muted = false;                        /* HA 实际静音状态 */
+                bool volume_up_intent = false;                /* 本次手势含上旋 (推送时决定是否解除静音), worker 推送后清除 */
+                uint32_t volume_last_ha_ms = 0;               /* worker 上次成功取值/推送时间 (缓存新鲜度) */
+                volatile bool volume_push_pending = false;    /* tick 置位, worker 推送后清除 */
+                float volume_push_value = 0.0f;               /* 待推送音量, tick 多次步进折叠为一次 HTTP */
+                /* launcher 任务私有 (同 screensaver_list_selection 惯例,
+                   无需锁): 防抖计时与 HUD 状态. */
+                uint32_t volume_last_step_ms = 0;             /* 最后一次旋钮步进时间 (400ms 防抖基准) */
+                uint32_t volume_hud_until_ms = 0;             /* HUD 显示截止 (最后步进 +1.2s) */
+                bool volume_hud_visible = false;              /* 到期由 tick 重渲染擦除 */
+
+                /* Screensaver data: weather (slow poll) + GLM 5h quota
                    (feeds the PORT A LED idle display and the screensaver
                    edge usage ring) + agenda (next Apple event/reminder
                    line, slow poll).
@@ -87,8 +102,6 @@ namespace MOONCAKE
                    clock. */
                 WEATHER_CLIENT::WeatherInfo weather;
                 uint32_t weather_last_poll_ms = 0;
-                int mail_unread = 0;
-                uint32_t mail_last_poll_ms = 0;
                 uint32_t glm_last_poll_ms = 0;
                 /* GLM 5h 窗口剩余百分比 (0-100), -1 = 尚无数据.
                    由 _data_worker_task 写入, 屏保渲染读取 (边缘用量环). */
@@ -136,18 +149,18 @@ namespace MOONCAKE
 
                 void _screensaver_tick();
                 void _screensaver_render();
-                /* 多页屏保: 公共背景 (夜空/星点/邮件图标; GLM 环仅时钟页) */
-                void _screensaver_draw_backdrop(int mail_unread);
+                /* 多页屏保: 公共背景 (夜空/星点; GLM 环仅时钟页) */
+                void _screensaver_draw_backdrop();
                 void _screensaver_render_clock(const struct tm& time_now,
                                                const WEATHER_CLIENT::WeatherInfo& weather,
-                                               int mail_unread, int glm_5h_pct,
+                                               int glm_5h_pct,
                                                const std::string& agenda_text);
                 void _screensaver_render_indices(const INDICES_CLIENT::IndicesInfo& indices,
-                                                 int mail_unread, int glm_5h_pct);
+                                                 int glm_5h_pct);
                 void _screensaver_render_watchlist(const std::vector<STOCK_CLIENT::StockItem>& watchlist,
-                                                   int mail_unread, int glm_5h_pct);
+                                                   int glm_5h_pct);
                 void _screensaver_render_market(const MARKET_CLIENT::MarketInfo& market,
-                                                int mail_unread, int glm_5h_pct);
+                                                int glm_5h_pct);
                 /* 行情行列表 (股指/自选股/市场页共用): SONOS 切歌风格
                    中心固定列表 —— 选中项白色圆角药丸高亮滑到屏幕中心
                    (指数缓出), 邻近行暗色上下排开, 底部 n/m 计数 */
@@ -159,7 +172,7 @@ namespace MOONCAKE
                 };
                 void _screensaver_draw_quote_rows(const std::vector<QuoteRow>& rows, int selection);
 
-                /* Guards Data_t::weather / mail_* across the worker task
+                /* Guards Data_t::weather etc. across the worker task
                    and the renderer. */
                 void* _data_lock = nullptr;   /* SemaphoreHandle_t, kept as
                                                  void* to keep the header

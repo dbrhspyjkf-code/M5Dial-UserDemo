@@ -26,7 +26,7 @@
 #define ICON_TAG_UP_OFFSET          -24
 #define ICON_TAG_DOWN_OFFSET        0
 
-#define ICON_NUM                    10
+#define ICON_NUM                    9
 
 
 /* Strucut to hold icon value */
@@ -49,7 +49,6 @@ static std::array<uint32_t, ICON_NUM> icon_color_list = {
     0x03A964,
     0x1AA198,
     0xEB8429,
-    0x04A279,
     0x008CD6,
     0x008C3E, /* ANSWER BOOK: 565 编码的蓝紫 #8B87F0, 与位图底色一致 */
     0xB565F3,
@@ -63,7 +62,6 @@ static std::array<std::string, ICON_NUM * 2> icon_tag_list = {
     "RFID", "READER",
     "BRIGHTNESS", "",
     "DEEPSEEK", "",
-    "EMAIL", "",
     "REACHY", "",
     "ANSWER", "BOOK",
     "TIMER", "",
@@ -77,7 +75,6 @@ static std::array<const uint16_t*, ICON_NUM> icon_pic_list = {
     image_data_icon_rfid,
     image_data_icon_brigntness,
     image_data_icon_deepseek,
-    image_data_icon_email,
     image_data_icon_reachy,
     image_data_icon_answer,
     image_data_icon_timer,
@@ -129,7 +126,7 @@ struct LauncherRender_CB_t : public SMOOTH_MENU::SimpleMenuCallback_t
                 const bool is_selected = i == selector.targetItem;
                 /* 注意: LovyanGFX 对裸 uint32 颜色按画布原生 565 解释
                    (不做 888 转换), 传入值需预先按 565 编码.
-                   i==7 (ANSWER BOOK) 的 0x008C3E 解码 = 蓝紫 #8B87F0,
+                   i==6 (ANSWER BOOK) 的 0x008C3E 解码 = 蓝紫 #8B87F0,
                    与位图烘焙的圆盘底色逐位相同, 位图硬边不可见 */
                 _canvas->fillSmoothCircle(
                     x, y,

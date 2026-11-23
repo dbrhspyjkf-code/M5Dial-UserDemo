@@ -17,6 +17,7 @@
 #include "../utilities/glm_client/glm_client.h"
 #include "../utilities/lunar_calendar/lunar_calendar.h"
 #include "../utilities/agenda_client/agenda_client.h"
+#include "../utilities/ha_client/ha_client.h"
 #include "../app_wifi_scan/deepseek_config.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -35,7 +36,7 @@ using namespace MOONCAKE::USER_APP;
    only clears on reboot, and when it's out, an on-screen touch button
    would be exactly as unreachable as everything else. */
 static const uint32_t REBOOT_HOLD_MS = 3000;
-static const int DEFAULT_SELECTED_APP = 6;  // Reachy
+static const int DEFAULT_SELECTED_APP = 5;  // Reachy
 
 
 void Launcher::_menu_init()
@@ -229,7 +230,6 @@ void Launcher::_screensaver_render()
     /* Snapshot the worker-owned data under the lock, then render from
        the copy - no std::string access races with _data_worker_task. */
     WEATHER_CLIENT::WeatherInfo weather;
-    int mail_unread = 0;
     int glm_5h_pct = -1;
     std::string agenda_text;
     INDICES_CLIENT::IndicesInfo indices;
@@ -239,7 +239,6 @@ void Launcher::_screensaver_render()
         if (xSemaphoreTake((SemaphoreHandle_t)_data_lock, pdMS_TO_TICKS(50)) == pdTRUE)
         {
             weather = _data.weather;
-            mail_unread = _data.mail_unread;
             glm_5h_pct = _data.glm_5h_remaining_pct;
             agenda_text = _data.agenda.ok ? _data.agenda.text : "";
             indices = _data.indices;
@@ -252,7 +251,6 @@ void Launcher::_screensaver_render()
             /* Lock busy (worker writing) - reuse nothing, render a
                neutral frame rather than blocking the UI tick. */
             weather.ok = false;
-            mail_unread = 0;
             glm_5h_pct = -1;
             agenda_text.clear();
             indices.ok = false;
@@ -263,13 +261,13 @@ void Launcher::_screensaver_render()
     /* 多页屏保 (环形 0→1→2→3→0): 旋钮切页/滚动, 每页独立渲染, 共用背景
        (0 = 时钟页, 1 = 股指页, 2 = 自选股页, 3 = 市场概览页) */
     if (_data.screensaver_page == 3)
-        _screensaver_render_market(market, mail_unread, glm_5h_pct);
+        _screensaver_render_market(market, glm_5h_pct);
     else if (_data.screensaver_page == 2)
-        _screensaver_render_watchlist(watchlist, mail_unread, glm_5h_pct);
+        _screensaver_render_watchlist(watchlist, glm_5h_pct);
     else if (_data.screensaver_page == 1)
-        _screensaver_render_indices(indices, mail_unread, glm_5h_pct);
+        _screensaver_render_indices(indices, glm_5h_pct);
     else
-        _screensaver_render_clock(time_now, weather, mail_unread, glm_5h_pct, agenda_text);
+        _screensaver_render_clock(time_now, weather, glm_5h_pct, agenda_text);
 }
 
 
@@ -335,11 +333,11 @@ static void _draw_the_clock_time(LGFX_Sprite* cv, int hour, int minute, uint32_t
 }
 
 /* ------------------------------------------------------------------ */
-/* 多页屏保公共背景: 夜空底色 + 星点 + 未读邮件图标.                    */
-/* 多页共用; 闪烁帧计数在此 (每次渲染恰好调用一次).                     */
+/* 多页屏保公共背景: 夜空底色 + 星点.                                   */
+/* 多页共用.                                                           */
 /* GLM 用量环只画在时钟页 (2026-10-14 下午需求).                       */
 /* ------------------------------------------------------------------ */
-void Launcher::_screensaver_draw_backdrop(int mail_unread)
+void Launcher::_screensaver_draw_backdrop()
 {
     const uint16_t col_bg     = lgfx::color565(0x22, 0x21, 0x30); /* 夜空底 */
     const uint16_t col_star_a = lgfx::color565(0x46, 0x52, 0x7E); /* 暗星点 */
@@ -370,35 +368,16 @@ void Launcher::_screensaver_draw_backdrop(int mail_unread)
         }
     }
 
-    /* 未读邮件图标 (顶部中央闪烁): 手绘白色线框信封 (不用 stock
-       icon_email 位图: 它带实心蓝底, 与屏保背景冲突). 2px 线宽.
-       按帧翻转闪烁而非按秒奇偶 - 渲染节奏可能与秒相位锁定. */
-    static uint32_t s_render_frame = 0;
-    const bool blink_on = (s_render_frame++ % 2) == 0;
-    if (mail_unread > 0 && blink_on)
-    {
-        const int x0 = 110, y0 = 18, w = 20, h = 16; /* center (120,26) */
-        cv->fillRect(x0, y0, w, 2, TFT_WHITE);          /* top */
-        cv->fillRect(x0, y0 + h - 2, w, 2, TFT_WHITE);  /* bottom */
-        cv->fillRect(x0, y0, 2, h, TFT_WHITE);          /* left */
-        cv->fillRect(x0 + w - 2, y0, 2, h, TFT_WHITE);  /* right */
-        /* flap: 两条对角线汇于低点, 各画两次 (1px 偏移) 匹配 2px 线宽 */
-        cv->drawLine(x0 + 2, y0 + 2, x0 + w / 2, y0 + h / 2 + 1, TFT_WHITE);
-        cv->drawLine(x0 + 2, y0 + 3, x0 + w / 2, y0 + h / 2 + 2, TFT_WHITE);
-        cv->drawLine(x0 + w - 3, y0 + 2, x0 + w / 2, y0 + h / 2 + 1, TFT_WHITE);
-        cv->drawLine(x0 + w - 3, y0 + 3, x0 + w / 2, y0 + h / 2 + 2, TFT_WHITE);
-    }
-
 }
 
 
 /* 屏保第一页: 时钟 + 日期/星期农历/天气/行程提醒 */
 void Launcher::_screensaver_render_clock(const struct tm& time_now,
                                          const WEATHER_CLIENT::WeatherInfo& weather,
-                                         int mail_unread, int glm_5h_pct,
+                                         int glm_5h_pct,
                                          const std::string& agenda_text)
 {
-    _screensaver_draw_backdrop(mail_unread);
+    _screensaver_draw_backdrop();
 
     /* GLM 5h 用量环 (仅时钟页): 从 12 点方向顺时针, 弧长 = 剩余百分比
        ×3.6°, 与 PORT A LED 阵列同语义 (满环 = 新窗口, 随用量缩减).
@@ -560,6 +539,38 @@ void Launcher::_screensaver_render_clock(const struct tm& time_now,
         _data.hal->canvas->drawCenterString(disp_buf, 120, 174);
     }
 
+    /* 音量 HUD (时钟页旋钮 = HomePod 音量, 2026-11-12): 日程行以下的
+       空白区底部居中, 最后一次旋钮动作后显示 1.2s, 到期由 tick 重渲染
+       擦除. ha_volume < 0 = 还没有 HA 取回的有效值 (取值中/失败).
+       静音时标注 MUTED (下旋不解除静音, 只显示 VOL 会误导). */
+    if (_data.volume_hud_visible)
+    {
+        float volume;
+        bool muted;
+        if (xSemaphoreTake((SemaphoreHandle_t)_data_lock, pdMS_TO_TICKS(20)) == pdTRUE)
+        {
+            volume = _data.ha_volume;
+            muted = _data.ha_muted;
+            xSemaphoreGive((SemaphoreHandle_t)_data_lock);
+        }
+        else
+        {
+            volume = -1.0f;
+            muted = false;
+        }
+        char hud_buf[16];
+        if (volume < 0.0f)
+            snprintf(hud_buf, sizeof(hud_buf), "VOL --");
+        else if (muted)
+            snprintf(hud_buf, sizeof(hud_buf), "MUTED %d%%", (int)lroundf(volume * 100.0f));
+        else
+            snprintf(hud_buf, sizeof(hud_buf), "VOL %d%%", (int)lroundf(volume * 100.0f));
+        _data.hal->canvas->setFont(GUI_FONT_CN_SMALL);
+        _data.hal->canvas->setTextSize(1);
+        _data.hal->canvas->setTextColor(col_temp); /* 行星青, 与温度行同色 */
+        _data.hal->canvas->drawCenterString(hud_buf, 120, 206);
+    }
+
     _data.hal->canvas->pushSprite(0, 0);
 }
 
@@ -682,9 +693,9 @@ void Launcher::_screensaver_draw_quote_rows(const std::vector<QuoteRow>& rows, i
 
 /* 屏保股指页: 上证/深成/创业板/科创50/道琼斯/纳斯达克/恒生 */
 void Launcher::_screensaver_render_indices(const INDICES_CLIENT::IndicesInfo& indices,
-                                           int mail_unread, int glm_5h_pct)
+                                           int glm_5h_pct)
 {
-    _screensaver_draw_backdrop(mail_unread);
+    _screensaver_draw_backdrop();
 
     std::vector<QuoteRow> rows;
     if (indices.ok)
@@ -705,9 +716,9 @@ void Launcher::_screensaver_render_indices(const INDICES_CLIENT::IndicesInfo& in
 
 /* 屏保自选股页 (第三页): hermes /api/stocks/portfolio */
 void Launcher::_screensaver_render_watchlist(const std::vector<STOCK_CLIENT::StockItem>& watchlist,
-                                             int mail_unread, int glm_5h_pct)
+                                             int glm_5h_pct)
 {
-    _screensaver_draw_backdrop(mail_unread);
+    _screensaver_draw_backdrop();
 
     std::vector<QuoteRow> rows;
     if (!watchlist.empty())
@@ -738,9 +749,9 @@ void Launcher::_screensaver_render_watchlist(const std::vector<STOCK_CLIENT::Sto
 
 /* 屏保市场概览页 (第四页): 比特币/黄金/美元人民币/布伦特原油 */
 void Launcher::_screensaver_render_market(const MARKET_CLIENT::MarketInfo& market,
-                                          int mail_unread, int glm_5h_pct)
+                                          int glm_5h_pct)
 {
-    _screensaver_draw_backdrop(mail_unread);
+    _screensaver_draw_backdrop();
 
     std::vector<QuoteRow> rows;
     if (market.ok)
@@ -862,7 +873,70 @@ void Launcher::_screensaver_tick()
             _data.screensaver_encoder_pending += (int)(current_count - prev_encoder_count);
             const int steps = _data.screensaver_encoder_pending / 2;
             _data.screensaver_encoder_pending -= steps * 2;
-            if (steps != 0 && _data.screensaver_page != 0)
+            if (steps != 0 && _data.screensaver_page == 0)
+            {
+                /* 时钟页旋钮 = HomePod 音量 (2026-11-12 需求). 语义照抄
+                   AppSonos::_handle_encoder: 0.05/挡夹 [0,1], HUD 1.2s;
+                   网络 (取值/推送) 一律由 _data_worker_task 做, 这里只动
+                   信箱标志. */
+                _data.hal->buzz.tone(steps > 0 ? 6000 : 7000, 20);
+
+                float volume;
+                bool fetched_ok;
+                if (xSemaphoreTake((SemaphoreHandle_t)_data_lock, pdMS_TO_TICKS(50)) == pdTRUE)
+                {
+                    fetched_ok = _data.ha_volume >= 0.0f;
+                    volume = _data.ha_volume;
+                    xSemaphoreGive((SemaphoreHandle_t)_data_lock);
+                }
+                else
+                {
+                    fetched_ok = false;
+                    volume = -1.0f;
+                }
+
+                if (!fetched_ok)
+                {
+                    /* 还没有有效音量值: 让 worker 去取 (进入屏保时已预取,
+                       这里兜底失败重试, 2s 冷却防弱网连续重试), HUD 显示
+                       VOL …, 旋钮本身不动数值 */
+                    if (millis() - _data.volume_last_step_ms > 2000)
+                    {
+                        _data.volume_fetch_pending = true;
+                        _data.volume_last_step_ms = millis();
+                    }
+                    _data.volume_hud_visible = true;
+                    _data.volume_hud_until_ms = millis() + 1200;
+                    _screensaver_render();
+                    _data.screensaver_last_render_ms = millis();
+                }
+                else
+                {
+                    volume += 0.05f * steps;
+                    if (volume < 0.0f)
+                        volume = 0.0f;
+                    if (volume > 1.0f)
+                        volume = 1.0f;
+
+                    if (xSemaphoreTake((SemaphoreHandle_t)_data_lock, pdMS_TO_TICKS(50)) == pdTRUE)
+                    {
+                        _data.ha_volume = volume;
+                        _data.volume_push_value = volume;
+                        /* 上旋意图置位, 推送后由 worker 清除 (与 AppSonos
+                           相同: 静音时上旋要解除静音, 下旋不动) */
+                        if (steps > 0)
+                            _data.volume_up_intent = true;
+                        _data.volume_push_pending = true;
+                        xSemaphoreGive((SemaphoreHandle_t)_data_lock);
+                    }
+                    _data.volume_last_step_ms = millis();
+                    _data.volume_hud_visible = true;
+                    _data.volume_hud_until_ms = millis() + 1200;
+                    _screensaver_render();
+                    _data.screensaver_last_render_ms = millis();
+                }
+            }
+            else if (steps != 0 && _data.screensaver_page != 0)
             {
                 /* 旋钮滴答声 (与主菜单同款 6000/7000Hz 20ms): hal 的
                    _encoder_moved_callback 只在 carousel 的 wasMoved()
@@ -910,6 +984,7 @@ void Launcher::_screensaver_tick()
             _data.screensaver_page = 0;         /* 下次进入回到时钟页 */
             _data.screensaver_list_selection = 0;
             _data.screensaver_list_pos = -1.0f;
+            _data.volume_hud_visible = false;   /* 音量 HUD 不带入下次屏保 */
             _data.want_fast_quotes = false;
             _data.watchlist_refresh_now = false;
             _data.screensaver_last_activity_ms = millis();
@@ -957,6 +1032,17 @@ void Launcher::_screensaver_tick()
             }
         }
 
+        /* 音量 HUD 到期: 清标志后重渲染一次, 整页重绘自然盖掉 HUD 文本 */
+        if (_data.volume_hud_visible && millis() > _data.volume_hud_until_ms)
+        {
+            _data.volume_hud_visible = false;
+            if (_data.screensaver_page == 0)
+            {
+                _screensaver_render();
+                _data.screensaver_last_render_ms = millis();
+            }
+        }
+
         /* The Clock 呼吸冒号: 时钟页以 25Hz 用专用小 sprite (20x48)
            局部推屏, 开销极小; 分钟数字切换由每秒整帧渲染完成 */
         static uint32_t s_last_colon_ms = 0;
@@ -998,11 +1084,14 @@ void Launcher::_screensaver_tick()
     {
         _data.screensaver_on = true;
         _data.screensaver_started_ms = millis();
-        /* LED 灯阵: 进入待机, 日期+时间轮播 (有未读邮件则优先滚 NEW EMAIL) */
+        /* LED 灯阵: 进入待机, 待机信息轮播 */
         LED_MATRIX::set_screensaver(true);
         /* Ask the data worker for an immediate poll (non-blocking -
            see Data_t::weather). */
         _data.force_poll = true;
+        /* 顺带预取 HomePod 音量: 用户随后旋钮调音量时首挡就有真实值
+           (worker 在时钟页旋钮分支之外也会处理该标志) */
+        _data.volume_fetch_pending = true;
         _screensaver_render();
         _data.screensaver_last_render_ms = millis();
     }
@@ -1118,18 +1207,15 @@ void Launcher::_app_open_callback(uint8_t selectedNum)
             app_ptr = new MOONCAKE::USER_APP::WiFi_Scan;
             break;
         case 5:
-            app_ptr = new MOONCAKE::USER_APP::BLE_Server;
-            break;
-        case 6:
             app_ptr = new MOONCAKE::USER_APP::AppReachy;
             break;
-        case 7:
+        case 6:
             app_ptr = new MOONCAKE::USER_APP::MoreMenu;
             break;
-        case 8:
+        case 7:
             app_ptr = new MOONCAKE::USER_APP::AppTimer;
             break;
-        case 9:
+        case 8:
             // One entry for both speakers: the app's dial flips Sonos/HomePod.
             app_ptr = new MOONCAKE::USER_APP::AppSonos;
             break;
@@ -1148,7 +1234,7 @@ void Launcher::_app_open_callback(uint8_t selectedNum)
         }
 
         /* Run app */
-        _simple_app_manager(app_ptr, selectedNum == 6);
+        _simple_app_manager(app_ptr, selectedNum == 5);
         
         /* Free app */
         delete app_ptr;
@@ -1234,7 +1320,7 @@ void Launcher::onCreate()
     _launcher_init();
     _data.menu->getSelector()->reset(millis());
 
-    /* Start the background data worker (weather + unread mail). See
+    /* Start the background data worker (weather etc). See
        Data_t::weather for why this must NOT run on the launcher task. */
     _data_lock = xSemaphoreCreateMutex();
     if (_data_lock == nullptr)
@@ -1258,10 +1344,89 @@ void Launcher::_data_worker_task(void* arg)
 
     while (true)
     {
-        vTaskDelay(pdMS_TO_TICKS(1000));
+        /* 分片睡眠: 平时仍是 1s 节拍, 但时钟页旋钮调音量 (fetch/push
+           信箱) 时提前唤醒, 推送延迟从 ~1s 降到 ~50ms. volatile 标志
+           单字读, 免锁窥视即可. */
+        for (int i = 0; i < 20; i++)
+        {
+            if (data.volume_fetch_pending || data.volume_push_pending)
+                break;
+            vTaskDelay(pdMS_TO_TICKS(50));
+        }
+
+        /* 屏保时钟页旋钮的音量信箱: 取值 (HA get_state) / 推送
+           (volume_set; 静音时上旋先解除 - 语义与 AppSonos::_push_volume
+           相同, 静音扬声器会吞掉 volume_set). 放在循环最顶部, 不受下方
+           各轮询的锁失败 continue 影响. 两次 HA 调用之间最小间隔 400ms
+           已由 tick 侧防抖保证. 失败不自动重试: 下一次旋钮步进会重新
+           置位, 本地值保留让 HUD 不回跳. */
+        if (data.volume_fetch_pending)
+        {
+            auto st = HA_CLIENT::get_state(SONOS_HA_BASE_URL, SONOS_HA_TOKEN,
+                                           SONOS_POD_ENTITY_ID);
+            if (xSemaphoreTake((SemaphoreHandle_t)self->_data_lock, pdMS_TO_TICKS(100)) == pdTRUE)
+            {
+                if (st.ok)
+                {
+                    data.ha_volume = st.volume;
+                    data.ha_muted = st.muted;
+                    data.volume_last_ha_ms = millis();
+                }
+                /* 失败: ha_volume 保持 -1 (HUD 显示 VOL --), tick 侧
+                   冷却后重试 */
+                data.volume_fetch_pending = false;
+                xSemaphoreGive((SemaphoreHandle_t)self->_data_lock);
+            }
+            if (!st.ok)
+                ESP_LOGW("Launcher", "volume fetch failed (http %d)", st.http_status);
+        }
+
+        if (data.volume_push_pending)
+        {
+            float volume = 0.0f;
+            bool muted = false, up_intent = false;
+            if (xSemaphoreTake((SemaphoreHandle_t)self->_data_lock, pdMS_TO_TICKS(100)) == pdTRUE)
+            {
+                volume = data.volume_push_value;
+                muted = data.ha_muted;
+                up_intent = data.volume_up_intent;
+                xSemaphoreGive((SemaphoreHandle_t)self->_data_lock);
+            }
+
+            bool ok = true;
+            if (muted && up_intent)
+            {
+                /* 静音 + 上旋: 先解除静音, 否则 volume_set 被吞 (AppSonos
+                   同款行为); 下旋保留静音, 刻意静音的音箱不应突然出声 */
+                ok = HA_CLIENT::set_mute(SONOS_HA_BASE_URL, SONOS_HA_TOKEN,
+                                         SONOS_POD_ENTITY_ID, false);
+                if (ok)
+                {
+                    if (xSemaphoreTake((SemaphoreHandle_t)self->_data_lock, pdMS_TO_TICKS(100)) == pdTRUE)
+                    {
+                        data.ha_muted = false;
+                        xSemaphoreGive((SemaphoreHandle_t)self->_data_lock);
+                    }
+                }
+            }
+            if (ok)
+                ok = HA_CLIENT::set_volume(SONOS_HA_BASE_URL, SONOS_HA_TOKEN,
+                                           SONOS_POD_ENTITY_ID, volume);
+
+            if (xSemaphoreTake((SemaphoreHandle_t)self->_data_lock, pdMS_TO_TICKS(100)) == pdTRUE)
+            {
+                data.volume_push_pending = false;
+                data.volume_up_intent = false;
+                if (ok)
+                    data.volume_last_ha_ms = millis();
+                xSemaphoreGive((SemaphoreHandle_t)self->_data_lock);
+            }
+            if (!ok)
+                ESP_LOGW("Launcher", "volume push failed (vol %.0f%%)", volume * 100.0f);
+        }
 
         /* Weather: 10 minutes when healthy, 30s retry while failing.
-           Mail: 1 minute. Agenda: 5 minutes. force_poll pulls all of
+           Agenda: 5 minutes. force_poll pulls all of
            them immediately (screensaver entry). */
         bool force;
         {
@@ -1295,23 +1460,6 @@ void Launcher::_data_worker_task(void* arg)
                 data.weather_last_poll_ms = millis();
                 xSemaphoreGive((SemaphoreHandle_t)self->_data_lock);
             }
-        }
-
-        if (force || now - data.mail_last_poll_ms > 60000)  /* 1min (2026-09-26 用户要求, 读掉邮件后 LED 提示要及时熄灭) */
-        {
-            auto folders = EMAIL_CLIENT::get_unread(EMAIL_API_BASE_URL);
-            int unread = 0;
-            for (auto& f : folders)
-                unread += f.unread;
-            if (xSemaphoreTake((SemaphoreHandle_t)self->_data_lock, portMAX_DELAY) == pdTRUE)
-            {
-                data.mail_unread = unread;
-                data.mail_last_poll_ms = millis();
-                xSemaphoreGive((SemaphoreHandle_t)self->_data_lock);
-            }
-            /* PORT A 灯阵: 未读 > 0 → 蓝色 NEW EMAIL 间歇滚动
-               (STOCK app 在前台时本 app 让位, 见 led_matrix.h 优先级) */
-            LED_MATRIX::set_unread(unread);
         }
 
         /* 行程/提醒 (Apple 日历+提醒, hermes /agenda): 5min 节奏.
@@ -1468,9 +1616,8 @@ void Launcher::onRunning()
 
     /* Weather is slow-changing: refresh every 10 minutes - but on
        failure retry in 30s so a flaky WiFi link self-heals quickly
-       instead of blanking the screensaver for a full cycle. Unread mail
-       can change any minute: refresh every 2 minutes. Both polls run
-       on _data_worker_task - nothing network touches this task. */
+       instead of blanking the screensaver for a full cycle. All polls
+       run on _data_worker_task - nothing network touches this task. */
 
     _screensaver_tick();
     if (!_data.screensaver_on)

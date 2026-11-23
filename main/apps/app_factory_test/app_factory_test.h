@@ -51,8 +51,6 @@ namespace MOONCAKE
                 void _wifi_test_start_task();
                 void _wifi_test();
 
-                void _ble_test();
-
 
             public:
                 FACTORY_TEST::Data_t _data;
