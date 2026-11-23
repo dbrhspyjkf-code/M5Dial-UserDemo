@@ -24,4 +24,17 @@ namespace WIFI_CONNECT
      * event loop, deinit NVS). Safe to call only after a successful connect().
      */
     void disconnect();
+
+    /**
+     * @brief Force a disassociate + rejoin even while the STA looks
+     * connected. For the wedge where association and RSSI are fine but
+     * name resolution (.local / mDNS queries) has died - connect() would
+     * return early on its latched s_connected and do nothing; a fresh
+     * association rebuilds the DHCP lease and rejoins multicast groups,
+     * which is what the mDNS query path needs. Blocks up to timeout_ms
+     * waiting for the rejoin.
+     *
+     * @return true if reconnected (GOT_IP), false on failure/timeout.
+     */
+    bool reconnect(uint32_t timeout_ms);
 }

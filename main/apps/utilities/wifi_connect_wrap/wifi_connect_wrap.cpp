@@ -149,6 +149,36 @@ namespace WIFI_CONNECT
         return s_connected;
     }
 
+    bool reconnect(uint32_t timeout_ms)
+    {
+        if (!s_initialized || s_event_group == nullptr)
+        {
+            /* WiFi never brought up (or fully torn down) - reconnect() has
+               nothing to rejoin; connect() owns first-time bring-up. */
+            return false;
+        }
+
+        /* Deliberate disconnect: the DISCONNECTED event handler fires on
+           this and calls esp_wifi_connect() on its own, so the rejoin is
+           already in flight while we wait for GOT_IP below. */
+        s_connected = false;
+        xEventGroupClearBits(s_event_group, WIFI_CONNECTED_BIT | WIFI_FAIL_BIT);
+        esp_wifi_disconnect();
+
+        EventBits_t bits = xEventGroupWaitBits(
+            s_event_group,
+            WIFI_CONNECTED_BIT | WIFI_FAIL_BIT,
+            pdFALSE, pdFALSE,
+            pdMS_TO_TICKS(timeout_ms));
+
+        s_connected = (bits & WIFI_CONNECTED_BIT) != 0;
+        if (!s_connected)
+        {
+            ESP_LOGE(TAG, "forced reconnect failed or timed out");
+        }
+        return s_connected;
+    }
+
     void disconnect()
     {
         if (!s_initialized)
