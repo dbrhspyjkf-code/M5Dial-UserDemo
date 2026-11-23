@@ -38,3 +38,9 @@
 // Create a long-lived token in the MA web UI (Settings -> user profile).
 // #define SONOS_MA_API_URL    "http://your_ma_host:8095"
 // #define SONOS_MA_API_TOKEN  "your_ma_long_lived_token"
+
+// Optional: synced-lyrics proxy (LRCLIB with a Music Assistant first source;
+// the radio_relay service also serving /radio). Undefined/empty disables the
+// lyrics view entirely - tapping the title/artist band then keeps its old
+// show/hide-controls behaviour.
+// #define SONOS_LYRICS_URL "http://your_proxy_host:8769/lyrics"

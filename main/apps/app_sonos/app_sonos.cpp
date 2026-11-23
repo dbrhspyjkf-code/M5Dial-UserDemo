@@ -19,6 +19,13 @@ using namespace MOONCAKE::USER_APP::SONOS;
 namespace
 {
     constexpr uint32_t POLL_MS = 2000;
+    /* WiFi 自愈 (2026-11-12 实测故障): 关联和 RSSI 都正常但 mDNS 解析
+       挂死, HA 调用全部秒败, 应用卡在 OFFLINE 屏, 只有重启能救。连续
+       失败达 WIFI_REHEAL_AFTER_FAILS 次 (约 20-40s) 且过了冷却就强制
+       重新关联 (重建 DHCP/multicast, 修复 .local 解析); HA 真宕机时
+       重连无害, 按冷却节律重复。404 (实体消失) 不触发 - 重连救不了。 */
+    constexpr uint32_t WIFI_REHEAL_AFTER_FAILS = 8;
+    constexpr uint32_t WIFI_REHEAL_COOLDOWN_MS = 60000;
     constexpr uint32_t PROGRESS_REFRESH_MS = 500;
     constexpr uint32_t MARQUEE_REFRESH_MS = 250;
     constexpr uint32_t VOLUME_DEBOUNCE_MS = 400;
@@ -354,6 +361,17 @@ void AppSonos::_refresh_state()
             // unreachable server, and it never fixes itself by retrying.
             _data.error_message = media.http_status == 404
                 ? "ENTITY NOT FOUND" : "HOME ASSISTANT OFFLINE";
+        }
+        // WiFi 自愈: 连续失败达阈值且冷却已过 → 强制重新关联 (见文件头
+        // WIFI_REHEAL 注释)。跳过 404 - 实体消失不是网络问题, 重连无用。
+        if (media.http_status != 404 &&
+            _data.poll_fail_count >= WIFI_REHEAL_AFTER_FAILS &&
+            millis() - _data.last_wifi_heal_ms > WIFI_REHEAL_COOLDOWN_MS)
+        {
+            _data.last_wifi_heal_ms = millis();
+            ESP_LOGW(_tag, "%u consecutive HA failures (http %d) - forcing WiFi reassociate",
+                     (unsigned)_data.poll_fail_count, media.http_status);
+            WIFI_CONNECT::reconnect(4000);
         }
         return;
     }

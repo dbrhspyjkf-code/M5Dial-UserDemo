@@ -35,6 +35,17 @@ namespace
     constexpr int BUTTON_REGION_SIZE = 40;
     constexpr int BUTTON_REGION_X[3] = {40, 100, 160};
     constexpr uint16_t BUTTON_GLYPH = 0x0000;
+    /* Lyrics view (theme background, progress ring kept). Vertical slots
+       stay inside the 117px inner ring radius; the visible chord narrows
+       towards the top, so the header title is the most compacted element. */
+    constexpr int LYRICS_TITLE_WIDTH = 108;
+    constexpr int LYRICS_PREV_Y = 52;
+    constexpr int LYRICS_NEXT_Y = 162;
+    constexpr int LYRICS_CUR_Y_SINGLE = 100;
+    constexpr int LYRICS_CUR_Y_TOP = 86;
+    constexpr int LYRICS_CUR_Y_BOTTOM = 114;
+    constexpr int LYRICS_CUR_WIDTH = 200;
+    constexpr int LYRICS_SIDE_WIDTH = 176;
 
     enum class PlaybackButton { PREVIOUS, PLAY_PAUSE, NEXT };
 
@@ -57,6 +68,59 @@ namespace
             result.erase(end);
         }
         return result.empty() ? std::string(suffix) : result + suffix;
+    }
+
+    /* Split a lyric line into at most two render rows at a UTF-8 character
+       boundary. Truncating lyrics mid-sentence (compact_label) hides words
+       the user is trying to sing along with, so overflow wraps instead. */
+    void wrap_two_lines(lgfx::v1::LGFXBase* canvas, const std::string& text,
+                        int max_width, std::string& first, std::string& second)
+    {
+        first = text;
+        second.clear();
+        if (text.empty() || canvas->textWidth(text.c_str()) <= max_width)
+        {
+            return;
+        }
+
+        size_t split = 0;
+        int width = 0;
+        size_t i = 0;
+        while (i < text.size())
+        {
+            size_t next = i + 1;
+            while (next < text.size() &&
+                   (static_cast<unsigned char>(text[next]) & 0xC0) == 0x80)
+            {
+                ++next;
+            }
+            width += canvas->textWidth(text.substr(i, next - i).c_str());
+            if (width > max_width)
+            {
+                break;
+            }
+            split = next;
+            i = next;
+        }
+        if (split == 0)
+        {
+            first = "...";
+            return;
+        }
+        first = text.substr(0, split);
+        while (!first.empty() && first.back() == ' ')
+        {
+            first.pop_back();
+        }
+        second = text.substr(split);
+        while (!second.empty() && second[0] == ' ')
+        {
+            second.erase(0, 1);
+        }
+        if (canvas->textWidth(second.c_str()) > max_width)
+        {
+            second = compact_label(canvas, second, max_width);
+        }
     }
 
     void draw_playback_button(lgfx::v1::LGFXBase* canvas, int x, int y,
@@ -613,4 +677,91 @@ void GUI_Sonos::renderTitleMarquee(const std::string& title, int offsetPx)
                                -(offsetPx % cycle_width), 3);
     _marquee_sprite.clearClipRect();
     _marquee_sprite.pushSprite(_canvas->getParent(), TITLE_X, TITLE_Y - 3);
+}
+
+void GUI_Sonos::renderLyrics(const std::string& title, const std::string& previousLine,
+                             const std::string& currentLine, const std::string& nextLine,
+                             LYRICS::State lyricsState, int volumePercent, bool showVolume,
+                             bool muted, bool externalInput, float positionSeconds,
+                             float durationSeconds)
+{
+    auto* panel = _canvas->getParent();
+    panel->fillScreen(_theme_color);
+    panel->setTextSize(1.0f);
+
+    // Context header in the same slot the queue uses for its position
+    // readout; compacted hardest because the chord is narrowest up there.
+    panel->setFont(GUI_FONT_CN_SMALL);
+    if (!title.empty())
+    {
+        panel->setTextColor(0x7BEF);
+        panel->drawCenterString(compact_label(panel, title, LYRICS_TITLE_WIDTH).c_str(),
+                                SCREEN_CENTER, 14);
+    }
+
+    // Full-frame context: base ring + whole elapsed arc. The incremental
+    // append path (renderLyricsRing) continues from here between renders.
+    _drawProgressRing(panel, positionSeconds, durationSeconds, true);
+
+    if (lyricsState != LYRICS::State::READY)
+    {
+        panel->setFont(GUI_FONT_CN_SMALL);
+        panel->setTextColor(0xBDF7);
+        panel->drawCenterString(lyricsState == LYRICS::State::NONE ? "NO LYRICS"
+                                                                   : "LOADING LYRICS...",
+                                SCREEN_CENTER, SCREEN_CENTER - 6);
+    }
+    else
+    {
+        panel->setFont(GUI_FONT_CN_SMALL);
+        if (!previousLine.empty())
+        {
+            panel->setTextColor(0x7BEF);
+            panel->drawCenterString(
+                compact_label(panel, previousLine, LYRICS_SIDE_WIDTH).c_str(),
+                SCREEN_CENTER, LYRICS_PREV_Y);
+        }
+        if (!nextLine.empty())
+        {
+            panel->setTextColor(0x7BEF);
+            panel->drawCenterString(compact_label(panel, nextLine, LYRICS_SIDE_WIDTH).c_str(),
+                                    SCREEN_CENTER, LYRICS_NEXT_Y);
+        }
+
+        // Instrumental gaps come through as empty timed lines: show the
+        // surrounding lines but leave the centre blank instead of pinning
+        // the previous line in the current slot.
+        std::string current_first;
+        std::string current_second;
+        wrap_two_lines(panel, currentLine, LYRICS_CUR_WIDTH, current_first,
+                       current_second);
+        if (!current_first.empty())
+        {
+            panel->setFont(GUI_FONT_CN_BIG);
+            panel->setTextColor(TFT_WHITE);
+            if (current_second.empty())
+            {
+                panel->drawCenterString(current_first.c_str(), SCREEN_CENTER,
+                                        LYRICS_CUR_Y_SINGLE);
+            }
+            else
+            {
+                panel->drawCenterString(current_first.c_str(), SCREEN_CENTER,
+                                        LYRICS_CUR_Y_TOP);
+                panel->drawCenterString(current_second.c_str(), SCREEN_CENTER,
+                                        LYRICS_CUR_Y_BOTTOM);
+            }
+        }
+    }
+
+    // Bottom line keeps the player view's semantics (page name / VOL / MUTED
+    // / TV INPUT); the playback buttons never appear here - tapping returns
+    // to the player instead.
+    draw_dynamic_overlays(panel, volumePercent, false, false, showVolume,
+                          _activePageLabel(), true, muted, externalInput);
+}
+
+void GUI_Sonos::renderLyricsRing(float positionSeconds, float durationSeconds)
+{
+    _drawProgressRing(_canvas->getParent(), positionSeconds, durationSeconds, false);
 }

@@ -88,6 +88,8 @@ namespace MOONCAKE
                 int queue_selected_index = 0;
                 uint32_t last_queue_render_ms = 0;
                 int poll_fail_count = 0;
+                /* 上次 WiFi 强制重连时间 (连续失败自愈的冷却基准) */
+                uint32_t last_wifi_heal_ms = 0;
                 bool volume_dirty = false;
                 /* A muted speaker swallows volume changes, so remember both
                    the state and whether the user is asking for more. */

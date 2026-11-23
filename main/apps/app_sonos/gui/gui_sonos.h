@@ -6,6 +6,7 @@
 
 #include "../../utilities/gui_base/gui_base.h"
 #include "../../utilities/ha_client/ha_client.h"
+#include "../../utilities/lyrics/lyrics.h"
 #include <array>
 #include <string>
 
@@ -35,6 +36,19 @@ class GUI_Sonos : public GUI_Base
                                  float positionSeconds, float durationSeconds,
                                  bool showControls, bool showVolume, bool muted,
                                  bool externalInput);
+
+        /* Full lyrics view (theme background, like the queue views): dim
+           context title on top, previous/current/next lyric lines in the
+           middle, progress ring and the shared bottom status line. Draws
+           only on the panel - the canvas keeps holding the streamed cover
+           for the return to the player view. */
+        void renderLyrics(const std::string& title, const std::string& previousLine,
+                          const std::string& currentLine, const std::string& nextLine,
+                          LYRICS::State lyricsState, int volumePercent, bool showVolume,
+                          bool muted, bool externalInput, float positionSeconds,
+                          float durationSeconds);
+        /* Incremental ring append between two full lyrics renders. */
+        void renderLyricsRing(float positionSeconds, float durationSeconds);
 
         bool titleNeedsMarquee(const std::string& title);
         void renderTitleMarquee(const std::string& title, int offsetPx);
