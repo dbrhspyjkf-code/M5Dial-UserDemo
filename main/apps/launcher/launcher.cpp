@@ -25,6 +25,7 @@
 #include <ctime>
 #include <cstring>
 #include <cmath>
+#include "esp_heap_caps.h"
 #include "esp_system.h"
 
 
@@ -1312,6 +1313,19 @@ void Launcher::onSetup()
 }
 
 
+/* Static stack/TCB/mutex for _data_worker_task: on no-PSRAM ESP32-S3,
+   by the time Launcher::onCreate() runs (after 115KB canvas + album-art
+   staging + WiFi/lwIP/MQTT/RC522/LED_MATRIX), dynamic heap is fragmented
+   enough that an 8KB contiguous xTaskCreate allocation intermittently
+   fails silently (observed 2026-12-08 via JTAG: data_worker absent,
+   screensaver weather/agenda/indices/market/GLM all permanently dead).
+   Reserving the permanent worker in .bss costs zero net RAM and makes
+   startup 100% deterministic (same fix as utilities/lyrics). */
+static constexpr uint32_t DATA_WORKER_STACK_BYTES = 8192;
+static StaticSemaphore_t s_data_lock_buf;
+static StackType_t s_data_worker_stack[DATA_WORKER_STACK_BYTES];
+static StaticTask_t s_data_worker_tcb;
+
 /* Life cycle */
 void Launcher::onCreate()
 {
@@ -1322,7 +1336,7 @@ void Launcher::onCreate()
 
     /* Start the background data worker (weather etc). See
        Data_t::weather for why this must NOT run on the launcher task. */
-    _data_lock = xSemaphoreCreateMutex();
+    _data_lock = xSemaphoreCreateMutexStatic(&s_data_lock_buf);
     if (_data_lock == nullptr)
     {
         ESP_LOGE(_tag, "failed to create data lock");
@@ -1333,8 +1347,19 @@ void Launcher::onCreate()
        (见 AGENT_HANDOFF 2026-09-23 记录), 任何 core-0 TLS 的 RSA
        硬件加速初始化都会 abort - 2026-10-14 屏保数据源增多后
        随机重启变须繁, 按同一修复模式绑核 */
-    if (xTaskCreatePinnedToCore(_data_worker_task, "data_worker", 8192, this, 5, nullptr, APP_CPU_NUM) != pdPASS)
+    TaskHandle_t worker = xTaskCreateStaticPinnedToCore(
+        _data_worker_task, "data_worker", DATA_WORKER_STACK_BYTES,
+        this, 5, s_data_worker_stack, &s_data_worker_tcb, APP_CPU_NUM);
+    if (worker == nullptr)
+    {
         ESP_LOGE(_tag, "failed to create data worker");
+    }
+    else
+    {
+        ESP_LOGI(_tag, "data_worker started (free=%u largest=%u)",
+                 static_cast<unsigned>(esp_get_free_heap_size()),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)));
+    }
 }
 
 void Launcher::_data_worker_task(void* arg)
@@ -1440,23 +1465,17 @@ void Launcher::_data_worker_task(void* arg)
         }
 
         uint32_t now = millis();
-        uint32_t weather_period = 600000;
-        bool weather_ok;
-        {
-            if (xSemaphoreTake((SemaphoreHandle_t)self->_data_lock, pdMS_TO_TICKS(100)) != pdTRUE)
-                continue;
-            weather_ok = data.weather.ok;
-            xSemaphoreGive((SemaphoreHandle_t)self->_data_lock);
-        }
-        if (!weather_ok)
-            weather_period = 30000;
+        static bool s_weather_last_ok = false;
+        const uint32_t weather_period = s_weather_last_ok ? 600000U : 30000U;
 
-        if (force || now - data.weather_last_poll_ms > weather_period)
+        if (force || data.weather_last_poll_ms == 0 || now - data.weather_last_poll_ms > weather_period)
         {
-            auto w = WEATHER_CLIENT::get_weather(WEATHER_SERVER_URL);
+            auto w = WEATHER_CLIENT::get_weather();
+            s_weather_last_ok = w.ok;
             if (xSemaphoreTake((SemaphoreHandle_t)self->_data_lock, portMAX_DELAY) == pdTRUE)
             {
-                data.weather = w;
+                if (w.ok)
+                    data.weather = w;
                 data.weather_last_poll_ms = millis();
                 xSemaphoreGive((SemaphoreHandle_t)self->_data_lock);
             }

@@ -1,6 +1,7 @@
 /**
  * @file weather_client_config.h
- * @brief Weather endpoint config. No secrets - hermes weather needs no auth.
+ * @brief LAN hermes server URL (used by agenda / indices / stock / market
+ * clients; weather itself now fetches directly from Open-Meteo).
  */
 #pragma once
 
